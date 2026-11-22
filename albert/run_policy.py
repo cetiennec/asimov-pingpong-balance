@@ -13,6 +13,19 @@ not while walking: that needs an SDK mode where the walking policy keeps the leg
 
 Stops when the ball is lost (no detection for 0.5 s, or off the blade), after --duration, or on Ctrl+C. Then the arm goes back
 to its starting pose and Albert is handed to Menlo's balance controller (balance()), never left to DAMP.
+
+Bounce mode (--bounce LO HI, gantry only, docs/bounce.md): DROP the ball onto the paddle centre from ~5 cm (the policy cannot
+launch a ball at rest: in sim the 11-22 arm brakes slower than gravity); once the 3D predictor tracks it bouncing over the
+blade, the bounce policy (43 inputs, outputs/albert_bounce_v2) keeps it bouncing to a target apex drawn in [LO, HI] m per
+catch. A ball that comes to rest for 1 s ends the catch (drop it again). The
+detector also searches the column above the blade (a ball in the air has the room behind it, not the red rubber); each
+detection becomes a 3D ball centre (pixel centre -> ray, apparent radius -> distance, the radius scale calibrated while the
+ball rests on the blade) for the 3D predictor (estimator.BallKF3D), which knows the paddle's hits from the arm's joint
+velocities. Same safety as balancing.
+
+    python -m albert.run_policy --sim --bounce 0.03 0.03 --duration 60 --hand     # simulated Albert, bouncing blade
+    python -m tools.mock_real --bounce -- albert.run_policy --supported --gantry --bounce 0.03 0.03 --duration 30
+    python -m albert.run_policy --supported --gantry --bounce 0.025 0.03            # Albert, hanging from its gantry
 """
 from __future__ import annotations
 
@@ -32,14 +45,25 @@ import time
 
 import numpy as np
 
-from albert.ball_camera import CameraModel, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi
+from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
-                           PERIOD, WAIST_IDX, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw)
+                           PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw)
 from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
 LOST_AFTER_S = 0.5
+BOUNCE_CKPTS = ("outputs/albert_bounce_v2/best.pt", "outputs/albert_bounce/best.pt")  # the first that exists
+AIR_HEIGHT = 0.25  # bounce mode: the detector searches up to this far above the blade (m)
+
+
+def bounce_stats(h, period=PERIOD):
+    """From a ball-height series (m above the blade, one value per control step): the apexes (local maxima above 1 cm)."""
+    h = np.asarray(h, float)
+    if len(h) < 3:
+        return np.array([])
+    k = np.flatnonzero((h[1:-1] > h[:-2]) & (h[1:-1] >= h[2:]) & (h[1:-1] > 0.01)) + 1
+    return h[k]
 
 
 def guard(state):
@@ -55,9 +79,11 @@ def guard(state):
 def main():
     graceful_signals()
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", default="outputs/albert_v3_final/best.pt",
-                   help="policy (default: v2A, trained on the sim matched to Albert's 2026-11-19 session; the previous one: "
-                        "outputs/albert_perturb/best.pt)")
+    p.add_argument("--ckpt", default=None,
+                   help="policy (default: outputs/albert_v3_final/best.pt; with --bounce: outputs/albert_bounce_v2/best.pt)")
+    p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
+                   help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
+                        "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
     p.add_argument("--sim", action="store_true", help="run on the simulated Albert")
     p.add_argument("--supported", action="store_true", help="confirms Albert hangs from its gantry")
     p.add_argument("--duration", type=float, default=120.0, help="whole session, s (several catches)")
@@ -104,6 +130,12 @@ def main():
     p.add_argument("--hand", action="store_true", help="--sim only: put the ball back 2 s after each loss, off-centre and rolling")
     p.add_argument("--hand-speed", type=float, default=0.10, help="--hand: up to this speed (m/s)")
     a = p.parse_args()
+    if a.ckpt is None:
+        a.ckpt = next((c for c in BOUNCE_CKPTS if _os.path.exists(c)), BOUNCE_CKPTS[-1]) if a.bounce else "outputs/albert_v3_final/best.pt"
+    if a.bounce and not a.sim and not a.gantry:
+        sys.exit("--bounce: on the gantry only for now (add --gantry, rope taut)")
+    if a.bounce and a.freestand:
+        sys.exit("--bounce: not with --freestand")
     if a.stance is None:  # always a known leg pose: Menlo's own varies (6 deg forward to 11 deg back on the gantry, 2026-11-20)
         a.stance = list(CENTRED_STANCE)
     if not a.sim:
@@ -123,7 +155,7 @@ def main():
                                 com_shift=a.com_shift, stance=a.stance)
     elif a.sim:
         from albert.sim_robot import SimAlbert
-        robot = SimAlbert(seed=a.seed)
+        robot = SimAlbert(seed=a.seed, bounce=bool(a.bounce))
     else:
         if not a.supported:
             sys.exit("Hang Albert from its gantry (for --stance: rope attached, slack once in the stance), then run again with "
@@ -133,11 +165,16 @@ def main():
     calib = load_calibration(sim=a.sim)
     if a.sim and a.freestand:  # the camera this sim renders, exactly (the sim calibration was fitted with the head elsewhere)
         calib = robot.exact_calibration(calib)
+    if a.sim and getattr(robot, "cam_size", None) and robot.cam_size[0] != calib["width"]:  # the sim renders bigger (bounce)
+        k_ = robot.cam_size[0] / calib["width"]
+        calib = dict(calib, width=robot.cam_size[0], height=robot.cam_size[1], params=list(calib["params"][:6]) + [calib["params"][6] * k_])
     cam = CameraModel.from_json(calib)
     ball = calib["ball"]  # the colour thresholds the camera was calibrated with
     policy = load_policy(a.ckpt)
     kin, kin_cam = Kinematics(), Kinematics()
-    obs_b = ObsBuilder(kin)
+    obs_b = BounceObsBuilder(kin, target=a.bounce[0]) if a.bounce else ObsBuilder(kin)
+    if a.bounce:
+        print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
     gains = {} if a.edge_gains else dict(kp=KP, kd=KD)
     q_lo = np.array([kin.m.jnt_range[kin.m.joint(j).id][0] for j in ARM_JOINTS]) * 0.97
     q_hi = np.array([kin.m.jnt_range[kin.m.joint(j).id][1] for j in ARM_JOINTS]) * 0.97
@@ -151,10 +188,13 @@ def main():
             return
         saved.append(True)
         hdr = (["t", "balancing", "ball_u", "ball_w"] + [f"q_{j}" for j in ARM_JOINTS] + [f"a{i}" for i in range(5)]
-               + ["t_state", "g_u", "g_w"] + (["true_u", "true_w"] if a.sim else []))
+               + ["t_state", "g_u", "g_w"] + (["ball_h", "ball_vh", "target"] + (["true_h"] if a.sim else []) if a.bounce else [])
+               + (["true_u", "true_w"] if a.sim else []))
         with open(a.log.replace(".csv", "_frames.csv"), "w", newline="") as fh:
             csv.writer(fh).writerows([["t", "t_capture", "det_u", "det_w", "mode", "accepted", "kf_u", "kf_w", "kf_vu", "kf_vw",
-                                       "bias_u", "bias_w", "g_u", "g_w"] + (["true_u", "true_w"] if a.sim else [])] + frame_rows)
+                                       "bias_u", "bias_w", "g_u", "g_w"] + (["det_x", "det_y", "det_z", "det_r_px", "det_air", "r_scale", "hint_px_x", "hint_px_y", "kf_h"]
+                                          + (["true_h", "true_px_x", "true_px_y"] if a.sim else []) if a.bounce else [])
+                                      + (["true_u", "true_w"] if a.sim else [])] + frame_rows)
         with open(a.log, "w", newline="") as fh:
             csv.writer(fh).writerows([hdr] + rows)
         print("log:", a.log, flush=True)
@@ -276,23 +316,100 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 img = f.to_numpy()
                 time.sleep(0)  # let the 50 Hz control loop run between the heavy steps
                 t_d = time.perf_counter()
-                roi = blade_roi(cam, *kin_cam.head_pose(), *kin_cam.blade_frame(), BLADE_R + 0.04, step=4) if a.roi else None
-                det = detect_roi(img, ball, roi, step=4, **det_hints())
+                frame_t["t"] = t_cap
+                res = find_ball(img, 4)
                 det_times.append(time.perf_counter() - t_d)
                 time.sleep(0)
-                uw, Rz = (None, None) if det is None else ball_on_blade_cov(cam, det[:2], *kin_cam.head_pose(), *kin_cam.blade_frame())
+                uw = res["uw"]
                 with det_lock:
-                    det_out.update(uw=uw, R=Rz, t_cap=t_cap, frame=f, seen=uw is not None)
+                    det_out.update(res, t_cap=t_cap, frame=f, seen=uw is not None or res["z3"] is not None)
                 if rec:
                     rec.add(img, f.received_at, t_cap)
                 if a.debug_video and len(dbg) < 22 * 300:  # keep what the detector saw (frame | masks), up to 5 min
                     dbg.append((debug_image(img, ball, step=4), uw, t_cap))
+
+        fx = cam._intr(cam.p[6])[0]
+        r_scale = []  # bounce mode: measured / expected apparent radius of the ball resting on the blade (lens, blob threshold)
+        shared = {"mode": "wait"}  # the control loop's mode, for the detector thread
+        last_px, frame_t = {"t": None, "px": None}, {"t": 0.0}  # bounce mode: the last detection's pixel and capture time
+
+        def ball_world_at_capture():
+            """Bounce mode: where the 3D predictor puts the ball at the capture time of the frame being detected (free flight
+            back over the latency), or None."""
+            try:
+                x = obs_b.kf.state()
+            except (TypeError, IndexError):
+                x = None
+            if x is None:
+                return None
+            L = a.cam_latency
+            return x[:3] - x[3:] * L + 0.5 * np.array([0.0, 0.0, -9.81]) * L * L
+
+        def air_hints():
+            """Bounce mode: the expected radius and pixel of the ball in the air (needed by the in-the-air search)."""
+            P = ball_world_at_capture()
+            if P is None:
+                return {}
+            px, z = cam.project(P, *kin_cam.head_pose())
+            if not (z > 0.05 and np.all(np.isfinite(px))):
+                return {}
+            return dict(r_px=float(fx * BALL_R / z), expect=(float(px[0]), float(px[1])))
+
+        def find_ball(img, step):
+            """One frame (kin_cam at its capture pose) -> dict: uw, R (the ball on the blade, balancing's measurement); bounce
+            mode: also z3, R3 (the ball centre in 3D and its covariance), det (x, y, radius px), air (found in the air)."""
+            hp, hR = kin_cam.head_pose(); b_c, b_R = kin_cam.blade_frame()
+            roi = blade_roi(cam, hp, hR, b_c, b_R, BLADE_R + 0.04, step=step) if a.roi else None
+            det = detect_roi(img, ball, roi, step=step, **det_hints())
+            uw, Rz = (None, None) if det is None else ball_on_blade_cov(cam, det[:2], hp, hR, b_c, b_R)
+            out = dict(uw=uw, R=Rz, z3=None, R3=None, det=det, air=False)
+            if not a.bounce:
+                return out
+            ah0 = air_hints()
+            out["hint"] = ah0.get("expect", (np.nan, np.nan))
+            aroi = air_roi(cam, hp, hR, b_c, b_R, BLADE_R + 0.04, AIR_HEIGHT, step=step) if a.roi else None
+            if det is None:  # not on the rubber: in the air above the blade, near where the predictor expects it?
+                ah = air_hints()
+                if ah:
+                    det = detect_roi(img, ball, aroi, step=step, on_blade=False, **ah)
+                    if det is None and last_px["t"] is not None and frame_t["t"] - last_px["t"] < 0.15:
+                        # or near the last detection (the predictor may be off after a hit): the ball moves < ~100 px a frame
+                        det = detect_roi(img, ball, aroi, step=step, on_blade=False, r_px=ah["r_px"], expect=last_px["px"],
+                                         gate_px=5.0 * ah["r_px"])
+                    out.update(det=det, air=det is not None)
+            else:  # the radius as the in-air search measures it: the on-blade one varies 0.7-0.9 x (the blade mask clips the
+                # ball's shaded edge; sim 2026-11-22), the in-air one is steady (0.87-0.94 x, the colour threshold): scaled below
+                d2 = detect_roi(img, ball, aroi, step=step, on_blade=False, r_px=det[2], expect=det[:2], gate_px=max(det[2], 4.0))
+                if d2 is None:
+                    det = None
+                else:
+                    det = (det[0], det[1], d2[2])
+                    out["det"] = det
+                    if shared["mode"] == "wait" and uw is not None:  # resting on the blade at a known distance: radius scale
+                        o, _ = cam.ray(det[:2], hp, hR)
+                        r_exp = fx * BALL_R / np.linalg.norm(b_c + b_R @ np.array([uw[0], uw[1], BLADE_HT + BALL_R]) - o)
+                        r_scale.append(det[2] / r_exp); del r_scale[:-30]
+            if det is not None:
+                last_px.update(t=frame_t["t"], px=(det[0], det[1]))
+                sc = float(np.median(r_scale)) if len(r_scale) >= 5 else 1.0
+                out["z3"], out["R3"] = ball_3d(cam, (det[0], det[1], det[2] / sc), hp, hR)
+            return out
 
         def det_hints():
             """For the frame being detected (kin_cam at its capture pose): the ball's expected radius in pixels, and the pixel
             where the predictor puts the ball at the capture time. {} without --det-hints."""
             if not a.det_hints:
                 return {}
+            if a.bounce:  # the expected radius where the blade is; the pixel from the 3D predictor
+                hp, hR = kin_cam.head_pose()
+                _, depth = cam.project(kin_cam.blade_frame()[0], hp, hR)
+                if not depth > 0.05:
+                    return {}
+                h = dict(r_px=float(fx * BALL_R / depth))
+                ah = air_hints()
+                if "expect" in ah:
+                    h["expect"] = ah["expect"]
+                return h
             hp, hR = kin_cam.head_pose(); b_c, b_R = kin_cam.blade_frame()
             _, depth = cam.project(b_c, hp, hR)
             if not depth > 0.05:
@@ -309,6 +426,15 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     hints["expect"] = (float(px[0]), float(px[1]))
             return hints
 
+        def sim_truth_px():
+            """--sim, bounce: the true height and the true ball's pixel now (for the frame log)."""
+            e = robot.env
+            hp, hR = kin_cam.head_pose()
+            c_t, R_t = e.blade_frame(); rel, _ = e.ball_in_blade()
+            b_c, b_R = kin_cam.blade_frame()
+            px, _ = cam.project(b_c + b_R @ rel, hp, hR)
+            return [robot.ball_height_truth()[0], float(px[0]), float(px[1])]
+
         def ball_estimate():
             """Latest result of the detector thread: (u, w) or None, the frame, its capture time."""
             if a.sim:  # simulated time: run the detector inline, on new frames only
@@ -323,13 +449,12 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     img = f.to_numpy()
                     if rec:
                         rec.add(img, f.received_at, t_cap)
-                    roi = blade_roi(cam, *kin_cam.head_pose(), *kin_cam.blade_frame(), BLADE_R + 0.04, step=3) if a.roi else None
-                    det = detect_roi(img, ball, roi, step=3, **det_hints())
+                    frame_t["t"] = t_cap
+                    res = find_ball(img, 4 if img.shape[1] >= 1280 else 3)
                     det_times.append(time.perf_counter() - t_d)
-                    uw, Rz = (None, None) if det is None else ball_on_blade_cov(cam, det[:2], *kin_cam.head_pose(), *kin_cam.blade_frame())
-                    det_out.update(uw=uw, R=Rz, t_cap=t_cap, frame=f)
+                    det_out.update(res, t_cap=t_cap, frame=f)
             with det_lock:
-                return det_out["uw"], det_out["frame"], det_out["t_cap"], det_out["R"]
+                return det_out["uw"], det_out["frame"], det_out["t_cap"], det_out["R"], det_out.get("z3"), det_out.get("R3"), det_out.get("det"), det_out.get("air")
 
         if not a.sim:
             threading.Thread(target=detector, daemon=True).start()
@@ -357,6 +482,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         if guard_ctx and not guard_ctx.running:
             guard_ctx.__enter__()
         mode, seen, n_catch, t_start_bal = "wait", 0, 0, 0.0
+        last_ft_wait, n_track, rest_wait, rest_run = None, 0, 0, 0  # bounce mode: tracking the dropped ball while waiting
         recent = []  # consecutive on-blade detections while waiting (t, uw): balancing starts from a straight, slow track
         t_rearm = 0.0  # after a loss, no new start before this time (the hand is putting the ball back)
         last_logged = None
@@ -392,16 +518,23 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 q_arm = fw_to_mjcf(q[ARM_IDX])
                 qd_arm = np.array([st.joints[i].vel or 0.0 for i in ARM_IDX]) / ARM_SIGN
                 quat = st.quat if st.quat is not None else (1, 0, 0, 0)  # IMU orientation (the body leans on the gantry)
-                uw, f, t_cap, det_R = ball_estimate()
+                uw, f, t_cap, det_R, z3, R3, det_px, det_air = ball_estimate()
                 t_now = st.received_at  # the clock of the frames' capture times (monotonic on Albert, simulated time in sim)
                 if a.truth_ball:
                     uw, t_cap, det_R = robot.ball_truth(), t_now, None
-                fresh = uw is not None and t_cap != last_ft
+                    if a.bounce:
+                        z3, R3 = robot.env.d.xpos[robot.env.ball_body].copy(), np.eye(3) * 1e-6
+                shared["mode"] = mode
+                # what the predictor is fed: the ball on the blade (balancing) or in 3D (bounce; a ball in the air has no uw)
+                fresh = (z3 is not None if (a.bounce and mode != "wait") else uw is not None) and t_cap != last_ft
                 new_frame = t_cap is not None and t_cap != last_logged
                 accepted = None
                 if fresh:
                     last_ft = t_cap
-                obs_b.tick(t_now, q_arm, quat, q[WAIST_IDX])  # the ball predictor advances with the blade's tilt
+                if a.bounce:  # the 3D predictor advances with the blade's pose and motion (arm model + joint velocities)
+                    obs_b.tick(t_now, q_arm, quat, q[WAIST_IDX], qd_arm)
+                else:
+                    obs_b.tick(t_now, q_arm, quat, q[WAIST_IDX])  # the ball predictor advances with the blade's tilt
                 t_prev, t_last = t_last, t_now
                 act = np.zeros(5)
                 if mode == "wait":
@@ -410,7 +543,27 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         q_target = np.clip(q_target + np.clip(0.5 * dq, -0.02, 0.02), q_lo, q_hi)
                     elif not a.level:  # back to the home pose the policy starts from, slowly (0.3 rad/s at most)
                         q_target = q_target + np.clip(q_home - q_target, -0.006, 0.006)  # the (levelled) start pose
-                    if fresh:
+                    if a.bounce:  # the 3D predictor tracks the dropped ball from two consistent detections (BallKF3D's start)
+                        if z3 is not None and t_cap != last_ft_wait:
+                            last_ft_wait = t_cap
+                            if obs_b.measure(t_cap, z3, R3) and obs_b.ball() is not None:
+                                n_track += 1
+                        xb, hb = obs_b.ball(), obs_b.height()
+                        if xb is None:
+                            n_track = 0
+                        moving = hb is not None and (abs(hb[1]) > 0.3 or hb[0] > 0.01)
+                        rest_wait = rest_wait + 1 if (hb is not None and not moving) else 0
+                        if rest_wait == 50 and t >= t_rearm:
+                            print("  ball at rest on the paddle: drop it onto the centre from ~5 cm", flush=True)
+                        if (xb is not None and n_track >= 3 and moving and np.hypot(*xb[:2]) < BLADE_R - BALL_R and hb[0] < 0.3
+                                and t >= t_rearm):
+                            mode, n_catch, t_start_bal, last_seen, rest_run = "balance", n_catch + 1, t, t, 0
+                            act_prev = np.zeros(5)
+                            obs_b.target = float(np.random.uniform(*a.bounce))
+                            last_uw = xb[:2]
+                            print(f"BOUNCE #{n_catch} at t={t:.1f} s, target apex {100 * obs_b.target:.1f} cm "
+                                  f"(ball {100 * hb[0]:.1f} cm above u={100*xb[0]:+.1f}, w={100*xb[1]:+.1f} cm)")
+                    elif fresh:
                         on = uw is not None and np.hypot(*uw) < BLADE_R - BALL_R  # well inside the blade
                         if on and (not recent or t_cap - recent[-1][0] < 0.3):
                             recent = (recent + [(t_cap, np.asarray(uw))])[-a.start_frames:]
@@ -418,7 +571,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         else:
                             recent = [(t_cap, np.asarray(uw))] if on else []
                     go = None
-                    if len(recent) >= a.start_frames and t >= t_rearm:
+                    if not a.bounce and len(recent) >= a.start_frames and t >= t_rearm:
                         # a ball resting or rolling moves on a straight line at a steady speed; one in the hand or bouncing
                         # does not. Velocity from the line fit, not from two frames (a hand's motion made the predictor
                         # throw the ball off the blade at once: 2026-11-22 G3, 9 starts lost within 0.1 s)
@@ -437,16 +590,28 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         obs_b.tick(t_now, q_arm, quat, q[WAIST_IDX])
                         print(f"BALANCE #{n_catch} at t={t:.1f} s (ball at u={100*last_uw[0]:+.1f}, w={100*last_uw[1]:+.1f} cm)")
                 else:
-                    if fresh:
-                        accepted = obs_b.measure(t_cap, uw, det_R)  # gated: a detection far from the prediction is ignored
+                    if fresh:  # gated: a detection far from the prediction is ignored
+                        accepted = obs_b.measure(t_cap, z3, R3) if a.bounce else obs_b.measure(t_cap, uw, det_R)
                     if fresh and accepted:
                         last_seen = t
                     x = obs_b.ball()
                     if x is not None:
                         last_uw = x[:2]
-                    if t - last_seen > LOST_AFTER_S or x is None or np.hypot(*x[:2]) > BLADE_R - 0.5 * BALL_R:
-                        print(f"  ball lost after {t - t_start_bal:.1f} s: WAIT (arm glides back to home), put the ball back")
+                    off = x is None or np.hypot(*x[:2]) > BLADE_R - 0.5 * BALL_R
+                    rested = False
+                    if a.bounce and x is not None:  # in the air above the blade, the ball may be outside the disc for a moment
+                        hh, vhh = obs_b.height()
+                        off = (off and hh < 0.02) or hh < -0.03 or hh > 0.4
+                        rest_run = rest_run + 1 if (hh < 0.005 and abs(vhh) < 0.2) else 0
+                        rested = rest_run >= 50  # at rest for 1 s: the policy cannot launch it again
+                    if t - last_seen > LOST_AFTER_S or x is None or off or rested:
+                        if rested:
+                            print(f"  ball at rest after {t - t_start_bal:.1f} s: WAIT, drop it onto the paddle again")
+                        else:
+                            print(f"  ball lost after {t - t_start_bal:.1f} s: WAIT (arm glides back to home), put the ball back")
                         mode, recent, t_rearm = "wait", [], t + 0.5
+                        if a.bounce:  # the predictor starts again from the next drop
+                            obs_b.reset(); n_track, rest_wait, rest_run = 0, 0, 0
                     else:
                         obs = obs_b.build(q_arm, qd_arm, st.gravity, st.gyro)
                         act = np.clip(policy(obs), -1, 1)
@@ -459,24 +624,32 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 cmd = hold.copy(); cmd[ARM_IDX] = mjcf_to_fw(q_target)
                 cmd[NECK_YAW_IDX], cmd[NECK_PITCH_IDX] = neck
                 robot.trajectory(cmd, **gains); last_cmd = cmd
+                bh = (obs_b.height() or (np.nan, np.nan)) if a.bounce else None
                 rows.append([t, mode == "balance", *last_uw, *q_arm, *act, t_now, *(obs_b._R.T @ [0, 0, -1.0])[:2]]
+                            + ([*bh, obs_b.target] + ([robot.ball_height_truth()[0]] if a.sim else []) if a.bounce else [])
                             + ([*robot.ball_truth()] if a.sim else []))
                 if new_frame:  # every camera frame: what the detector said, whether the predictor took it, the estimate
                     last_logged = t_cap
                     xk = obs_b.ball()
                     frame_rows.append([t_now, t_cap, *(uw if uw is not None else (np.nan, np.nan)), mode, accepted,
                                        *(xk if xk is not None else [np.nan] * 4), *obs_b.kf.bias(), *obs_b._R.T[:2] @ [0, 0, -1.0]]
+                                      + ([*(z3 if z3 is not None else [np.nan] * 3), det_px[2] if det_px is not None else np.nan,
+                                          bool(det_air), float(np.median(r_scale)) if r_scale else np.nan, *det_out.get("hint", (np.nan, np.nan)),
+                                          (obs_b.height() or (np.nan,))[0]] + (sim_truth_px() if a.sim else []) if a.bounce else [])
                                       + ([*robot.ball_truth()] if a.sim else []))
                 if a.sim:
                     if k == 100:
                         robot.place_ball(*a.place)  # the "hand" puts the ball on the blade after 2 s
-                    elif a.hand and mode == "wait" and k > 100 and np.hypot(*robot.ball_truth()) > BLADE_R:
+                    elif a.bounce and k == 175:  # bounce: then picks it up and drops it from 6 cm (the rest calibrated the radius)
+                        robot.place_ball(*a.place, height=0.06)
+                    elif a.hand and mode == "wait" and k > 175 and (a.bounce or np.hypot(*robot.ball_truth()) > BLADE_R):
                         hand_wait += 1
                         if hand_wait >= 100:  # 2 s after the ball was lost, put it back as a person does: off-centre and rolling
                             hr = robot.env.rng
                             pr, pa, va = 0.035 * np.sqrt(hr.uniform()), hr.uniform(0, 2 * np.pi), hr.uniform(0, 2 * np.pi)
                             sp = hr.uniform(0, a.hand_speed)
-                            robot.place_ball(pr * np.cos(pa), pr * np.sin(pa), vel=(sp * np.cos(va), sp * np.sin(va)))
+                            robot.place_ball(pr * np.cos(pa), pr * np.sin(pa), vel=(sp * np.cos(va), sp * np.sin(va)),
+                                             height=0.06 if a.bounce else 0.0)
                             hand_wait = 0
                     if a.kick and k > 0 and k % 150 == 0:
                         e = robot.env; ang = robot.env.rng.uniform(0, 2 * np.pi)
@@ -497,7 +670,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         bal = sum(1 for r in rows if r[1]) * PERIOD
         if det_times:
             print(f"detector: {1000 * np.median(det_times):.1f} ms per frame (median), {1000 * np.percentile(det_times, 95):.1f} ms p95")
-        print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s balancing in total")
+        print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total")
+        if a.bounce and rows:
+            bounce_report(rows, a.sim)
         save_logs()  # before anything else moves the robot
         if a.stance and not a.sim:
             if guard_ctx and guard_ctx.tripped:
@@ -530,8 +705,33 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         r = np.array(rows, float); r = r[r[:, 1] > 0]
         err = np.hypot(r[:, 2] - r[:, -2], r[:, 3] - r[:, -1]) * 1000 if len(r) else np.array([np.nan])
         print(f"camera estimate vs truth: {np.mean(err):.1f} mm mean, {np.percentile(err, 95):.1f} mm p95")
+        if a.bounce and len(r):
+            eh = np.abs(r[:, 17] - r[:, 20]) * 1000
+            print(f"height estimate vs truth: {np.nanmedian(eh):.1f} mm median, {np.nanpercentile(eh, 95):.1f} mm p95")
     if a.video and frames:
         write_video(a.video, frames)
+
+
+def bounce_report(rows, sim):
+    """Per catch: time kept, bounces (apexes) and their regularity, from the true height (sim) and from the predictor's."""
+    r = np.array(rows, float)
+    on = r[:, 1] > 0
+    i_h, i_tgt = 17, 19  # ball_h, ball_vh, target (then true_h in sim) after t, balancing, u, w, q(5), a(5), t_state, g_u, g_w
+    starts = np.flatnonzero(on & ~np.r_[False, on[:-1]]); ends = np.flatnonzero(on & ~np.r_[on[1:], False])
+    allap, alln, allt = [], [], []
+    for k, (s0, s1) in enumerate(zip(starts, ends), 1):
+        h_est = r[s0:s1 + 1, i_h]
+        h = r[s0:s1 + 1, i_tgt + 1] if sim else h_est
+        ap = bounce_stats(h)[1:]  # the first apex can be the launch from rest
+        dur = (s1 - s0 + 1) * PERIOD
+        allap += list(ap); alln.append(len(ap)); allt.append(dur)
+        reg = f"apex {100 * ap.mean():.1f} +- {100 * ap.std():.1f} cm (CV {ap.std() / ap.mean():.2f})" if len(ap) > 1 else "apex -"
+        print(f"  catch {k}: {dur:4.1f} s, {len(ap)} bounces ({'true' if sim else 'estimated'} height), {reg}, "
+              f"target {100 * r[s0, i_tgt]:.1f} cm")
+    if allap:
+        ap = np.array(allap)
+        print(f"bounce: {np.mean(allt):.1f} s and {np.mean(alln):.1f} bounces per catch ({len(alln)} catches), "
+              f"{np.sum(alln) / np.sum(allt):.2f} bounces/s, apex {100 * ap.mean():.1f} +- {100 * ap.std():.1f} cm (CV {ap.std() / ap.mean():.2f})")
 
 
 def write_video(path, frames):

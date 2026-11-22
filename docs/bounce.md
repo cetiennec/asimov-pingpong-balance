@@ -123,3 +123,79 @@ camera, then 8 cm with the true ball state. Each segment is the longest of 6 epi
 | `tools/eval_bounce.py` | the tables above, `--video` |
 | `tests/test_ball_bounce.py`, `tests/test_kf3.py` | restitution drop test; predictor error (run as scripts or with pytest) |
 | `outputs/albert_bounce` | the policy (43 inputs), `args.json`, `log.csv`, `train.log` (stages a-d and the evaluation) |
+
+## On Albert: `run_policy --bounce` (2026-11-22, not run on the robot yet)
+
+```bash
+python -m albert.run_policy --supported --gantry --bounce 0.025 0.03      # Albert on its gantry (rope taut)
+python -m albert.run_policy --sim --bounce 0.03 0.03 --hand --cam-latency 0.105   # simulated Albert, rendered camera
+python -m tools.mock_real --bounce -- albert.run_policy --supported --gantry --bounce 0.03 0.03 --duration 45 --yes
+```
+
+**Procedure.** Same set-up, prompts and safety as balancing: TiltGuard, Ctrl+C / STOP file / any error -> arm glides home ->
+stand() -> balance(), never DAMP; gantry only (`--gantry` is required with `--bounce`). Then:
+1. Put the ball on the paddle **at rest** for ~2 s: the detector calibrates the ball's apparent size (`r_scale` in the frame
+   log, ~1.0). Its distance comes from that size.
+2. Pick it up and **drop it onto the paddle centre from ~5 cm**. The policy cannot launch a ball at rest: in sim, today's
+   arm (11-22 gains, 25 ms lag) brakes the blade slower than gravity even when commanded to reverse, so a resting ball never
+   leaves it, and PPO did not find a launch either.
+3. Once the 3D predictor has tracked the falling / bouncing ball for 3 detections over the blade, the policy takes over
+   ("BOUNCE #n"). The catch ends when the ball is lost (no accepted detection for 0.5 s, off the blade near its plane) or
+   rests on the blade for 1 s ("drop it again"). The arm glides back to home in between.
+
+**What changed in the runner.**
+- **Detector, ball in the air.** The detector looks for the ball only on the red blade, and its ring test wants red rubber
+  around it. Above ~2-3 cm the ball is outside that region, with the room behind it, so it's rejected. Bounce mode adds a
+  second search when the on-blade one finds nothing (`detect(on_blade=False)`, `air_roi`). It looks over the column above
+  the blade (up to 25 cm), with no blade region and no ring test, but it must match the predicted size and lie near the
+  predicted pixel (3 ball radii), or near the last detection (5 radii) when the predictor's guess misses.
+- **Apparent radius.** In the rendered sim, the on-blade detector's radius varies 0.7-0.9x the true one (the blade mask
+  clips the ball's shaded edge). The in-air search measures it steadily (0.87-0.94x), so bounce mode always measures the
+  radius that way and scales it by the ratio measured on the resting ball.
+- **3D detection** (`ball_camera.ball_3d`): pixel centre -> ray, radius -> distance, covariance as in training.
+- **Predictor** (`common.BounceObsBuilder`): `BallKF3D`. It gets the blade's pose from the arm model and its velocity from
+  the joint velocities (`Kinematics.blade_velocity`), and builds the 43-input observation with the target apex.
+- **Logs.** The run CSV gets `ball_h, ball_vh, target` (+ `true_h` in sim). The frame CSV gets the 3D detection, its radius,
+  in-air flag, radius scale, predictor's hint and height. At the end: bounces and apex regularity per catch.
+- **Simulated robot.** `SimAlbert(bounce=True)` (or `SIM_BOUNCE=1`, which `mock_real --bounce` sets) has the lively blade and
+  air drag, and renders the head camera at 1280 x 720 like Albert's stream. At 640 x 360 the ball is half as many pixels and
+  its distance twice as noisy.
+
+**Policy:** `outputs/albert_bounce_v2`. Fine-tuned from `albert_bounce` on today's arm and the 11-20 one (one per episode),
+the onboard camera (18-22 fps, 90-140 ms), targets 2-8 cm (`train_bounce.sh`, `ONLY_V2=1`). Training env, today's arm,
+20 fps / 115 ms camera, gantry, ball dropped (`tools/eval_bounce.py --cameras albert22`, 32 episodes of 20 s):
+
+| policy | target | kept | bounces/s | apex | apexes within ±25 % |
+|---|---|---|---|---|---|
+| `albert_bounce` | 3 cm | 2.1 s | 4.3 | 3.9 ± 1.6 cm | 28 % |
+| `albert_bounce` | 5 cm | 2.6 s | 4.1 | 5.9 ± 2.5 cm | 48 % |
+| **`albert_bounce_v2`** | 3 cm | 2.5 s | 4.7 | 3.2 ± 1.5 cm | 35 % |
+| **`albert_bounce_v2`** | 5 cm | 2.8 s | 4.6 | 4.7 ± 1.8 cm | 53 % |
+
+**The whole pipeline in sim** (rendered head camera, the real detector, 3D, predictor, policy; 90 s, the simulated hand drops
+the ball again after each loss):
+
+| run | target | catches | per catch | bounces/s | apex (CV) | estimate error |
+|---|---|---|---|---|---|---|
+| `--sim`, v2 | 3 cm | 20 | 0.5 s, 1.3 bounces | 2.4 | 3.7 ± 1.9 cm (0.51) | 25 mm (height 17 mm median) |
+| `--sim`, v2 | 5 cm | 20 | 0.6 s, 1.9 bounces | 3.2 | 3.4 ± 1.7 cm (0.49) | 22 mm (14 mm) |
+| `--sim`, `albert_bounce` | 3 cm | 23 | 0.8 s, 3.0 bounces | 3.8 | 4.1 ± 1.9 cm (0.47) | 24 mm (14 mm) |
+| `--sim`, `albert_bounce` | 5 cm | 22 | 0.6 s, 1.1 bounces | 2.0 | 4.5 ± 2.2 cm (0.49) | 25 mm (18 mm) |
+| `mock_real` (real-robot code path), v2 | 3 cm | 3 | 0.6 s, 3.3 bounces | 6.0 | 3.0 ± 1.5 cm (0.49), estimated height | — |
+
+The ball is kept for **about half a second, 1-3 bounces per drop**: a demonstration of the pipeline, not yet a skill.
+That's well under the training env's 2.5-2.8 s. The gap is perception on real images: the predictor's position is
+~2 cm off (training env: ~1 cm). In flight the detector finds the ball in 84 % of frames, but only 19 % come from the
+in-air search, and 22 % of detections are rejected by the predictor's gate. Once the predictor drifts after a hit, its hint
+points the in-air search to the wrong place, and the catch is lost.
+
+**Worth doing on the next robot day** (cheap, and it measures what limits this):
+- Record a few drops with `--bounce` and the raw camera. The frame log (in-air flag, radius, radius scale) shows whether
+  Albert's detector finds a ball in the air against the room, and how noisy its radius is. Both are only assumed so far.
+- Drop the ball on the still paddle from 30 cm (arm at home, no policy): the rebound height checks the sim's restitution
+  (0.83-0.90, expect 21-24 cm).
+- Keep `--bounce 0.025 0.03` (small, short flights); stop if the arm moves more than in balancing.
+
+**Next in sim:** train with the rendered camera's errors (radius bias, in-air misses) rather than the analytic model; a
+detector search that doesn't depend on the predictor (motion between frames); and a launch from rest with a stiffer arm
+command (or Menlo's gains).

@@ -387,6 +387,10 @@ class BallKF3D:
         """(x, y, z, vx, vy, vz) now (world), or None before the first detection."""
         return None if self.x is None else self.x.copy()
 
+    def bias(self):
+        """No flat-error states (BallKF has two): zeros, for the logs."""
+        return np.zeros(2)
+
 
 def detection_to_3d(o, d, r_px, f, centre_px_std=2.5, radius_px_std=1.2):
     """Head-camera detection -> ball centre in 3D and its covariance. o, d: camera centre and unit ray through the ball's image

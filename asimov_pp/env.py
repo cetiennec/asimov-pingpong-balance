@@ -653,9 +653,11 @@ class BalanceEnv:
             fell = dist > BLADE_R - 0.5 * BALL_R or h < -0.01 or h > 0.10
         else:  # off the blade (near its plane, outside the disc), below it, or out of reach
             fell = (dist > BLADE_R - 0.5 * BALL_R and h < 0.02) or h < -0.03 or h > max(0.4, 3 * self.bounce[1])
-            # the ball came to rest on the blade (0.5 s): the episode ends, so holding it still is not a way to survive
+            # the ball came to rest on the blade (0.5 s): the episode ends, so holding it still is not a way to survive. Before
+            # the first bounce (an episode that starts with the ball at rest, as on Albert: the ball is put on the paddle) the
+            # policy has 2 s to launch it
             self._rest = self._rest + 1 if (h < 0.004 and abs(vrel[2]) < 0.2) else 0
-            if self.rest_ends and self._rest >= 25 and not fell:
+            if self.rest_ends and self._rest >= (25 if self.n_bounces else 100) and not fell:
                 reward -= 1.0
                 return self._end(reward, dist, h, rested=True)
         bad = bool(d.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)

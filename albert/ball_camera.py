@@ -92,7 +92,7 @@ def _ball_like(pix, step, min_area, min_red_ring, r_px, size_lim=(0.5, 1.7)):
     return float(cx * step + step / 2), float(cy * step + step / 2), float(rr * step), area
 
 
-def detect(rgb, ball=BALL_WHITE, min_area=12, step=2, min_red_ring=0.35, r_px=None, expect=None, gate_px=None):
+def detect(rgb, ball=BALL_WHITE, min_area=12, step=2, min_red_ring=0.35, r_px=None, expect=None, gate_px=None, on_blade=True):
     """The ball on the paddle: a round blob of the ball's colour inside the blade region of the image (keep anything else white,
     a screen, a sheet of paper, out of the area right around the paddle).
     Returns (x, y, radius) in full-resolution pixels, or None. Searching only on the red blade keeps Albert's white shell,
@@ -100,9 +100,21 @@ def detect(rgb, ball=BALL_WHITE, min_area=12, step=2, min_red_ring=0.35, r_px=No
     A blob that fails because the ball merged with a bright background behind the blade's edge (a lamp, a neon sign:
     2026-11-20 M3) is split by brightness and its parts tested again.
     Optional hints from the robot: r_px, the ball's expected radius in pixels where the blade is (camera model); expect, the
-    pixel where the predictor expects the ball: then the ball-like blob nearest to it (within gate_px) wins, not the largest."""
+    pixel where the predictor expects the ball: then the ball-like blob nearest to it (within gate_px) wins, not the largest.
+    on_blade=False (bounce mode, a ball in the air above the blade: air_roi()): anywhere in the image given, without the red
+    blade region and the red-ring test (the ball has the room behind it, not the rubber); r_px and expect are then needed to
+    keep white clutter out, and only a blob within gate_px of the expected pixel is returned."""
     if np.asarray(rgb).size == 0:
         return None
+    if not on_blade:
+        if r_px is None or expect is None:
+            return None
+        found = _detect(rgb, ball, min_area, step, 0.0, r_px, size_lim=(0.6, 1.5), on_blade=False)
+        if not found:
+            return None
+        gate = gate_px if gate_px is not None else 3.0 * r_px
+        dist = [np.hypot(f[0] - expect[0], f[1] - expect[1]) for f in found]
+        return found[int(np.argmin(dist))][:3] if min(dist) <= gate else None
     found = _detect(rgb, ball, min_area, step, min_red_ring, r_px)
     if not found and r_px is not None and ball.get("color") == "white" and ball.get("min_val", 0.5) > 0.4:
         # nothing at the usual brightness: the camera darkens the whole image when a bright light is in view (a neon sign:
@@ -120,9 +132,11 @@ def detect(rgb, ball=BALL_WHITE, min_area=12, step=2, min_red_ring=0.35, r_px=No
     return max(found, key=lambda f: f[3])[:3]
 
 
-def _detect(rgb, ball, min_area, step, min_red_ring, r_px, size_lim=(0.5, 1.7)):
-    """The ball-like blobs (x, y, radius, area) at these colour thresholds."""
+def _detect(rgb, ball, min_area, step, min_red_ring, r_px, size_lim=(0.5, 1.7), on_blade=True):
+    """The ball-like blobs (x, y, radius, area) at these colour thresholds (on_blade=False: anywhere in the image)."""
     blade, col, core = masks(rgb, ball, step)
+    if not on_blade:
+        blade = np.ones_like(col)
     cand = ndimage.binary_opening(col & blade)
     lab, n = ndimage.label(cand)
     found = []
@@ -309,6 +323,28 @@ def blade_roi(cam, head_pos, head_R, blade_c, blade_R, radius, margin_px=24, ste
     if x1 - x0 < 8 * step or y1 - y0 < 8 * step:
         return None
     return int(x0), int(y0), int(x1), int(y1)
+
+
+def air_roi(cam, head_pos, head_R, blade_c, blade_R, radius, height, margin_px=24, step=4):
+    """Bounce mode: bounding box of the column above the blade (its disc grown to `radius`, from the blade up to `height` m
+    along its normal), where a bouncing ball can be; clipped to the image (the top of a high bounce leaves it). None if the
+    blade is not in front of the camera."""
+    lo = blade_roi(cam, head_pos, head_R, blade_c, blade_R, radius, margin_px, step)
+    hi = blade_roi(cam, head_pos, head_R, blade_c + blade_R[:, 2] * height, blade_R, radius, margin_px, step)
+    if lo is None and hi is None:
+        return None
+    boxes = [b for b in (lo, hi) if b is not None]
+    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+
+
+def ball_3d(cam, det, head_pos, head_R, centre_px_std=2.6, radius_px_std=1.2):
+    """Bounce mode: a detection (x, y, radius px) -> ball centre in 3D (the arm model's frame) and its 3x3 covariance: the
+    ray through the image centre, the distance from the apparent radius (estimator.detection_to_3d; the noise defaults are
+    the training's, asimov_pp/env.py CAM_CENTRE_PX / CAM_RADIUS_PX)."""
+    from asimov_pp.estimator import detection_to_3d
+    o, d = cam.ray(det[:2], head_pos, head_R)
+    fx = cam._intr(cam.p[6])[0]
+    return detection_to_3d(o, d, det[2], fx, centre_px_std, radius_px_std)
 
 
 def detect_roi(rgb, ball, roi, **kw):

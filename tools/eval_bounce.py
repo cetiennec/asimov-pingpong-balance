@@ -24,12 +24,13 @@ GANTRY_GRAVITY = (0.1214, 0.0081, -0.9929)              # albert.sim_robot.SIM_S
 # camera assumptions (the arm is Albert's in all: identified, 34 ms + 20-80 ms command lag):
 #   albert   Albert's head camera as measured: 18-30 fps, 70-160 ms, 2.6 px centre / 1.2 px radius noise, outliers, lost frames,
 #            the arm model's flat error
+#   albert22 as measured onboard on 2026-11-22: 20 fps, 115 ms
 #   fast     30 fps, 40-60 ms, same noise
 #   precise  Albert's timing, centre 1.3 px and radius 0.4 px (a lower-noise detector, or a marker of known size)
 #   flat     Albert's camera, an exact arm-model flat
 #   clean    all of these at once, no outliers or lost frames: what is left is the predictor's own error
 #   ideal    the true ball state
-CAMERAS = {"albert": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16)), "fast": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06)),
+CAMERAS = {"albert": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16)), "albert22": dict(cam_fps=(19, 21), cam_latency=(0.105, 0.125)), "fast": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06)),
            "precise": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16), cam_noise_px=(1.3, 0.4)),
            "flat": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16), tilt_bias=0.0),
            "clean": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_noise_px=(1.3, 0.4), tilt_bias=0.0, cam_outliers=0.0,

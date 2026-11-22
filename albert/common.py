@@ -92,6 +92,7 @@ class Kinematics:
         self.adr = {n: self.m.joint(n).qposadr[0] for n in ("waist_yaw_joint", "neck_yaw_joint", "neck_pitch_joint")}
         self.blade = self.m.geom("paddle_blade").id
         self.head = self.m.body("neck_pitch_link").id
+        self.arm_dof = [self.m.joint(j).dofadr[0] for j in ARM_JOINTS]
 
     def update(self, q_arm_mjcf, waist=0.0, neck_yaw=0.0, neck_pitch=0.0, base_quat=(1, 0, 0, 0)):
         d = self.d
@@ -110,6 +111,15 @@ class Kinematics:
 
     def head_pose(self):
         return self.d.xpos[self.head].copy(), self.d.xmat[self.head].reshape(3, 3).copy()
+
+    def blade_velocity(self, qd_arm_mjcf):
+        """Velocity of the blade centre and its angular velocity (world, the body standing still) for these arm joint
+        velocities, at the pose of the last update()."""
+        mujoco.mj_comPos(self.m, self.d)
+        jp, jr = np.zeros((3, self.m.nv)), np.zeros((3, self.m.nv))
+        mujoco.mj_jacGeom(self.m, self.d, jp, jr, self.blade)
+        qd = np.asarray(qd_arm_mjcf, float)
+        return jp[:, self.arm_dof] @ qd, jr[:, self.arm_dof] @ qd
 
     def ball_centre_world(self, u, w):
         """World position of a ball resting on the blade at (u, w) (m, blade frame)."""
@@ -157,6 +167,66 @@ class ObsBuilder:
         acc = -np.asarray(gravity_body, np.float64)  # standing still: the accelerometer reads -gravity
         return np.concatenate([ball, g_blade, np.asarray(gyro) * 0.25, acc, (np.asarray(q_arm) - HOME) / 0.3,
                                np.asarray(qd_arm) * 0.1, np.zeros(2), self.hist.ravel()]).astype(np.float32)
+
+
+class BounceObsBuilder(ObsBuilder):
+    """Bounce stage (asimov_pp/env.py, bounce=...): the 43-value observation, the ball from the 3D predictor
+    (estimator.BallKF3D) fed with 3D detections (ball_camera.ball_3d), its predictions using the blade's pose and velocity
+    from the arm model. ball() gives (u, w, vu, vw) on the blade like ObsBuilder (for the logs and the loss test);
+    height() the ball's height above the blade and its normal speed relative to it."""
+
+    def __init__(self, kin: Kinematics, target=0.03):
+        super().__init__(kin)
+        from asimov_pp.estimator import KF3_PARAMS, BallKF3D
+        self.kf = BallKF3D(dt=DT, **KF3_PARAMS)
+        self.target = target
+        self._blade = None
+
+    def tick(self, t, q_arm, base_quat, waist, qd_arm=None):
+        self.kin.update(q_arm, waist=waist, base_quat=base_quat)
+        c, R = self.kin.blade_frame()
+        v, w = self.kin.blade_velocity(np.zeros(5) if qd_arm is None else qd_arm)
+        self._R, self._blade = R, (c, R, v, w)
+        self.kf.step(t, self._blade)
+
+    def measure(self, t_cap, z, Rz):
+        """A 3D detection (world, the arm model's frame) captured at t_cap."""
+        return self.kf.measure(t_cap, z, Rz)
+
+    def start(self, t, z, v=None, Rz=None):
+        """Start the predictor at time t from a ball at z (world) moving at v (world)."""
+        self.kf.reset()
+        self.kf._start_at(t, np.asarray(z, float), np.eye(3) * 0.003 ** 2 if Rz is None else Rz, None if v is None else np.asarray(v, float))
+
+    def _rel(self):
+        x = self.kf.state()
+        if x is None or self._blade is None:
+            return None
+        c, R, vc, w = self._blade
+        rel = R.T @ (x[:3] - c)
+        vrel = R.T @ (x[3:] - vc - np.cross(w, x[:3] - c))
+        return rel, vrel
+
+    def ball(self):
+        r = self._rel()
+        return None if r is None else np.r_[r[0][:2], r[1][:2]]
+
+    def height(self):
+        r = self._rel()
+        return None if r is None else (float(r[0][2] - BALL_R - BLADE_HT), float(r[1][2]))
+
+    def build(self, q_arm, qd_arm, gravity_body, gyro):
+        g_blade = self._R.T @ np.array([0.0, 0.0, -1.0])
+        r = self._rel()
+        if r is None:
+            ball, extra = np.zeros(4), np.array([0.0, 0.0, self.target / 0.1])
+        else:
+            (rel, vrel) = r
+            ball = np.array([rel[0] / BLADE_R, rel[1] / BLADE_R, vrel[0] / 0.5, vrel[1] / 0.5])
+            extra = np.array([(rel[2] - BALL_R - BLADE_HT) / 0.1, vrel[2] / 2.0, self.target / 0.1])
+        acc = -np.asarray(gravity_body, np.float64)
+        return np.concatenate([ball, g_blade, np.asarray(gyro) * 0.25, acc, (np.asarray(q_arm) - HOME) / 0.3,
+                               np.asarray(qd_arm) * 0.1, np.zeros(2), extra, self.hist.ravel()]).astype(np.float32)
 
 
 def load_calibration(sim=False):

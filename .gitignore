@@ -21,5 +21,6 @@ outputs/*
 !outputs/albert_v3_final/
 !outputs/albert_v2A/
 !outputs/albert_bounce/
+!outputs/albert_bounce_v2/
 outputs/**/last.pt
 data/lerobot/

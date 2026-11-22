@@ -17,7 +17,7 @@ import numpy as np
 
 from albert.common import ARM_IDX, ARM_SIGN, FW_JOINTS, NECK_PITCH_IDX, NECK_YAW_IDX, WAIST_IDX, fw_to_mjcf, mjcf_to_fw
 from asimov_pp.env import N_SUB, BalanceEnv, Task
-from asimov_pp.model import ARM_JOINTS, BALL_R, BLADE_HT, build, standing_qpos
+from asimov_pp.model import ARM_JOINTS, BALL_M, BALL_R, BLADE_HT, build, standing_qpos
 
 from pathlib import Path
 
@@ -45,7 +45,10 @@ class _Frame:
 
 
 class SimAlbert:
-    def __init__(self, seed=0, cam_latency_s=CAM_LATENCY_S, cmd_delay_steps=None, arm_dyn=True):
+    def __init__(self, seed=0, cam_latency_s=CAM_LATENCY_S, cmd_delay_steps=None, arm_dyn=True, bounce=None, cam_size=None):
+        """bounce: the bounce stage's lively blade (restitution ~0.87) and air drag (None: SIM_BOUNCE=1 in the environment
+        turns it on, for tools/mock_real). cam_size: head-camera image (w, h); default 640 x 360, with bounce 1280 x 720 as
+        Albert's stream (the ball's apparent radius gives its distance: half the pixels, twice the noise)."""
         from albert.common import HOME
         TAUGHT_GRAVITY = SIM_STAND_GRAVITY  # fixed: the sim does not follow the robot's latest teaching
         # Albert's arm as identified from a real session (tools/sysid_arm.py): gains, damping, friction and a 34 ms command delay.
@@ -54,7 +57,11 @@ class SimAlbert:
         if cmd_delay_steps is None:  # SIM_CMD_DELAY overrides (sim-to-real checks: onboard, commands reach Edge faster)
             cmd_delay_steps = int(os.environ["SIM_CMD_DELAY"]) if "SIM_CMD_DELAY" in os.environ else (2 if dyn else 3)
         # same arm home and body lean as the real Albert (taught with teach_flat.py), so the policy sees the same situation
-        self.env = BalanceEnv(Task(max_steps=10**6), seed=seed, home_q=HOME, stand_gravity=TAUGHT_GRAVITY, arm_dyn=dyn)
+        if bounce is None:
+            bounce = os.environ.get("SIM_BOUNCE", "") not in ("", "0")
+        self.bounce = bool(bounce)
+        self.env = BalanceEnv(Task(max_steps=10**6), seed=seed, home_q=HOME, stand_gravity=TAUGHT_GRAVITY, arm_dyn=dyn,
+                              bounce=(0.05, 0.05) if self.bounce else None)
         self.env.reset()
         self.t = 0.0
         self.q_fw = np.array([_STAND_FW.get(n, 0.0) for n in FW_JOINTS])
@@ -81,7 +88,8 @@ class SimAlbert:
             for g in range(self.rm.ngeom):
                 if self.rm.geom_bodyid[g] == bid:
                     self.rm.geom_rgba[g] = [0.18, 0.18, 0.2, 1.0]
-        self.rend = mujoco.Renderer(self.rm, CAM_H, CAM_W)
+        self.cam_size = tuple(cam_size) if cam_size is not None else ((1280, 720) if self.bounce else (CAM_W, CAM_H))
+        self.rend = mujoco.Renderer(self.rm, self.cam_size[1], self.cam_size[0])
         self._stand = standing_qpos(self.rm)
         self._frames, self._next_frame_t = [], 0.0
         self.camera = SimpleNamespace(latest=self._latest)
@@ -146,6 +154,9 @@ class SimAlbert:
         applied = self._cmd_queue.pop(0) if len(self._cmd_queue) > self.cmd_delay_steps else self._cmd_queue[0]
         e.d.ctrl[e.act_ids] = fw_to_mjcf(applied[ARM_IDX])
         e._set_base(0)
+        if self.bounce:  # air drag, as in the env's step()
+            vb = e.d.qvel[e.ball_v:e.ball_v + 3]
+            e.d.xfrc_applied[e.ball_body, :3] = -e._drag * BALL_M * float(np.linalg.norm(vb)) * vb
         for _ in range(N_SUB):
             mujoco.mj_step(e.m, e.d)
         self.t += 0.02
@@ -162,11 +173,12 @@ class SimAlbert:
         e.d.qpos[e.ball_q:e.ball_q + 3] = [0, 0, -5]; e.d.qvel[e.ball_v:e.ball_v + 6] = 0
         mujoco.mj_forward(e.m, e.d)
 
-    def place_ball(self, u, w, still=True, vel=(0.0, 0.0)):
-        """Put the ball on the blade at (u, w) m. still=True: hold it there (for calibration snapshots)."""
+    def place_ball(self, u, w, still=True, vel=(0.0, 0.0), height=0.0):
+        """Put the ball on the blade at (u, w) m (height: dropped from that far above it). still=True: hold it there (for
+        calibration snapshots)."""
         e = self.env
         c, R = e.blade_frame()
-        e.d.qpos[e.ball_q:e.ball_q + 3] = c + R @ [u, w, BLADE_HT + BALL_R + 0.0005]
+        e.d.qpos[e.ball_q:e.ball_q + 3] = c + R @ [u, w, BLADE_HT + BALL_R + 0.0005 + height]
         e.d.qpos[e.ball_q + 3:e.ball_q + 7] = [1, 0, 0, 0]; e.d.qvel[e.ball_v:e.ball_v + 6] = 0
         if not still or any(vel):
             d_ = self.env.d; d_.qvel[e.ball_v:e.ball_v + 3] = R @ [vel[0], vel[1], 0.0]
@@ -175,6 +187,11 @@ class SimAlbert:
     def ball_truth(self):
         rel, _ = self.env.ball_in_blade()
         return rel[:2]
+
+    def ball_height_truth(self):
+        """The ball's height above the blade (m) and its world vertical speed."""
+        rel, _ = self.env.ball_in_blade()
+        return float(rel[2] - BALL_R - BLADE_HT), float(self.env.d.qvel[self.env.ball_v + 2])
 
     # --- camera ---
     def _camera_tick(self):

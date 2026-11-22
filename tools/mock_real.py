@@ -3,6 +3,8 @@ catch errors before a session on Albert. menlo.asimov.Robot is replaced by the s
 the ball is put on the paddle 3 s after the loop starts.
 
     python -m tools.mock_real [--freestand] -- albert.run_policy --supported --duration 15 --truth-ball
+    python -m tools.mock_real --bounce -- albert.run_policy --supported --gantry --bounce 0.03 0.03 --duration 30
+--bounce: the simulated robot has the bounce stage's lively blade and air drag (SimAlbert(bounce=True)).
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ STATE = {"held": False, "streamed_at": None}
 def main():
     argv = sys.argv[1:]
     free = "--freestand" in argv[: argv.index("--")]
+    if "--bounce" in argv[: argv.index("--")]:
+        os.environ["SIM_BOUNCE"] = "1"
     mod, args = argv[argv.index("--") + 1], argv[argv.index("--") + 2:]
 
     class MockRobot:
@@ -47,6 +51,8 @@ def main():
                     r.rope(0.5 if n["k"] < 150 else 0.0)
                 if n["k"] == 400:
                     r.place_ball(0.02, -0.01)
+                if os.environ.get("SIM_BOUNCE") and n["k"] in (475, 1100, 1700):  # bounce: dropped from 6 cm (three tries)
+                    r.place_ball(0.02, -0.01, height=0.06)
             r.trajectory = traj
             # Asimov Edge damps 2 s after the last setpoint: a prompt is only safe while set_joints() holds in the background
             # (or another thread streams). Track it.
@@ -117,7 +123,6 @@ def main():
     builtins.input = mock_input
     # run in a scratch folder: the scripts write their logs (albert_demo.csv, data/2026-11-19/albert_run.csv ...) to the current folder, and
     # a mock run must never overwrite a real recording. Inputs they read (run logs for --arm-replay) are copied in.
-    import os
     import shutil
     import tempfile
     repo = os.getcwd()

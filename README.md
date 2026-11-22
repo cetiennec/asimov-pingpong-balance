@@ -59,6 +59,7 @@ safety: lean watchdog every 20 ms; any error / Ctrl+C / ssh drop --> arm glides 
 | **`albert_v3_final`** | **default.** v2A fine-tuned across the gantry and free-standing leans (sim, free-standing: 70 % vs 65 %, ball 2.1 vs 2.7 cm off-centre) |
 | `albert_v2A` | trained on the sim matched to Albert (identified arm, tuned predictor, realistic camera); ran on Albert: 57 s / 60 free-standing |
 | `albert_v2B` | same, smoother-arm reward |
+| `albert_bounce_v2` | bounce, fine-tuned for Albert's 2026-11-22 arm and onboard camera: the default of `albert.run_policy --bounce` (gantry only; not run on the robot yet; in the full sim pipeline ~0.5 s and 1-3 bounces per drop, [`docs/bounce.md`](docs/bounce.md)) |
 | `albert_bounce` | **bounce stage** (sim only): keeps the ball bouncing to a target apex of 4-15 cm, 43 inputs. With Albert's camera model 3-4 s (12-15 bounces); with the true ball state 14-16 s of 20. [`docs/bounce.md`](docs/bounce.md) |
 | `albert_perturb`, `albert_balance` | first Albert policies (Kalman predictor, 40-100 ms arm delay) |
 | `albert_move` | walking stage (sim only, weak; Albert cannot walk with an external arm controller yet) |
@@ -97,6 +98,7 @@ uv run python -m albert.run_policy --sim --hand --duration 30          # the who
 uv run python -m albert.run_policy --sim --freestand --truth-ball      # standing without support, simulated
 uv run python -m tools.eval_albert outputs/albert_v3_final/best.pt     # robot-matched sim evaluation
 uv run python -m tools.eval_bounce outputs/albert_bounce/best.pt       # bounce stage, robot-matched (docs/bounce.md)
+uv run python -m albert.run_policy --sim --bounce 0.03 0.03 --hand --cam-latency 0.105   # bounce, whole pipeline in sim
 ```
 
 On the robot: `albert/README.md` (calibrations, gantry, free-standing), `albert/ONBOARD.md` (running on Albert's Pi).
