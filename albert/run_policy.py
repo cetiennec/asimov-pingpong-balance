@@ -48,7 +48,8 @@ import numpy as np
 from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
-                           PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw)
+                           PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw,
+                           uses_paddle_acc)
 from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
@@ -102,8 +103,8 @@ def main():
     p.add_argument("--camera-video", default=None, help="raw head-camera frames (halved, H.264) for the LeRobot dataset; default: "
                    "<log>_camera.mp4 (+ _camera.csv: frame times), '' to skip")
     p.add_argument("--lerobot", action=argparse.BooleanOptionalAction, default=None,
-                   help="after the run, rebuild the local LeRobot dataset with the camera (default: on for real runs on the Mac; "
-                        "on Albert's Pi onboard.sh does it on the Mac)")
+                   help="after the run, rebuild the local LeRobot dataset with the camera (face blur over every run: minutes). "
+                        "Default off; later: python -c 'from tools.export_lerobot import export_after_run; export_after_run()'")
     p.add_argument("--truth-ball", action="store_true", help="--sim only, debugging: use the true ball position, not the camera")
     p.add_argument("--kick", type=float, default=0.0, help="--sim only: flick the ball every 3 s with this speed (m/s)")
     p.add_argument("--freestand", action="store_true", help="--sim only: Albert standing on the floor (no gantry), legs held by PD")
@@ -182,9 +183,13 @@ def main():
         print("controller: MPC", a.mpc or "(defaults)")
     else:
         policy = load_policy(a.ckpt)
-    obs_b = BounceObsBuilder(kin, target=a.bounce[0]) if a.bounce else ObsBuilder(kin, paddle_acc=a.controller == "mpc")
     if a.bounce:
+        obs_b = BounceObsBuilder(kin, target=a.bounce[0])
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
+    else:
+        paddle_acc = a.controller == "mpc" or uses_paddle_acc(a.ckpt)  # the predictor the controller was made with
+        obs_b = ObsBuilder(kin, paddle_acc=paddle_acc)
+        print("ball predictor:", "tilt + paddle acceleration (KF_PARAMS_ACC)" if paddle_acc else "tilt only (KF_PARAMS)")
     gains = {} if a.edge_gains else dict(kp=KP, kd=KD)
     q_lo = np.array([kin.m.jnt_range[kin.m.joint(j).id][0] for j in ARM_JOINTS]) * 0.97
     q_hi = np.array([kin.m.jnt_range[kin.m.joint(j).id][1] for j in ARM_JOINTS]) * 0.97
@@ -215,8 +220,7 @@ def main():
         save_logs()
         from albert.frame_recorder import close_all
         close_all()
-    import platform
-    if a.lerobot if a.lerobot is not None else (not a.sim and platform.machine() not in ("aarch64", "armv7l")):
+    if a.lerobot:
         from tools.export_lerobot import export_after_run
         export_after_run(os.path.dirname(os.path.abspath(a.log)))  # Albert is with Menlo's balance controller by now
 
