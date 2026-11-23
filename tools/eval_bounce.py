@@ -51,7 +51,11 @@ def episode(args):
     import mujoco
     from asimov_pp.env import BalanceEnv, Task
     from asimov_pp.ppo import load_policy
-    pol = load_policy(ckpt)
+    if ckpt.startswith("bmpc"):  # the bouncing MPC (albert/bounce_mpc.py), 'bmpc' or 'bmpc:key=value,...'
+        from albert.bounce_mpc import BounceMPC
+        pol = BounceMPC(HOME_Q, target, ckpt[5:] if ckpt.startswith("bmpc:") else None)
+    else:
+        pol = load_policy(ckpt)
     e = BalanceEnv(Task(max_steps=int(seconds / 0.02)), seed=20_000 + seed, **env_kwargs(target, grav, camera=camera))
     o = e.reset(); dist, qd, vb, lost, seen = [], [], [], 0, 0
     n_cam = [0, 0]
@@ -61,8 +65,13 @@ def episode(args):
         det = orig(); n_cam[0] += 1; n_cam[1] += det is None
         return det
     e._cam_detect = counted
+    da, a_prev = [], None
     while True:
-        o, _, term, trunc, info = e.step(np.clip(pol(o), -1, 1))
+        a = np.clip(pol(o), -1, 1)
+        if a_prev is not None:
+            da.append(float(np.mean(np.abs(a - a_prev))))
+        a_prev = a
+        o, _, term, trunc, info = e.step(a)
         rel, _ = e.ball_in_blade(); dist.append(np.hypot(*rel[:2]))
         qd.append(np.abs(e.d.qvel[e.v_adr]))
         v = np.empty(6); mujoco.mj_objectVelocity(e.m, e.d, mujoco.mjtObj.mjOBJ_GEOM, e.blade_geom, v, 0)
@@ -70,7 +79,8 @@ def episode(args):
         if term or trunc:
             t = e.t * 0.02
             return dict(ok=not term, t=t, bounces=info["n_bounces"] / t, apexes=info["apexes"], dist=float(np.mean(dist)),
-                        qd=np.max(qd, 0), vb=float(np.percentile(vb, 99)), lost=n_cam[1] / max(n_cam[0], 1))
+                        qd=np.max(qd, 0), vb=float(np.percentile(vb, 99)), lost=n_cam[1] / max(n_cam[0], 1),
+                        da=float(np.mean(da)) if da else 0.0)
 
 
 def evaluate(ex, ckpt, target, grav, episodes, seconds, camera="albert"):
@@ -80,7 +90,8 @@ def evaluate(ex, ckpt, target, grav, episodes, seconds, camera="albert"):
                 bounces=np.mean([r["bounces"] for r in res]), apex=ap.mean() if len(ap) else np.nan,
                 apex_std=ap.std() if len(ap) else np.nan, within=100 * np.mean(np.abs(ap - target) < 0.25 * target) if len(ap) else 0,
                 dist=100 * np.mean([r["dist"] for r in res]), qd=np.max([r["qd"] for r in res], 0),
-                vb=np.mean([r["vb"] for r in res]), lost=100 * np.mean([r["lost"] for r in res]))
+                vb=np.mean([r["vb"] for r in res]), lost=100 * np.mean([r["lost"] for r in res]),
+                da=np.mean([r["da"] for r in res]))
 
 
 def main():
