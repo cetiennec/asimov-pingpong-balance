@@ -84,6 +84,9 @@ def main():
     p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
                         "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
+    p.add_argument("--controller", default="policy", choices=("policy", "mpc"),
+                   help="policy: the PPO checkpoint (--ckpt); mpc: the model-predictive controller (albert/mpc.py), SIMULATION-TESTED ONLY")
+    p.add_argument("--mpc", default="", help="--controller mpc: parameters, 'key=value,...' or a JSON file (albert/mpc.py MPCParams)")
     p.add_argument("--sim", action="store_true", help="run on the simulated Albert")
     p.add_argument("--supported", action="store_true", help="confirms Albert hangs from its gantry")
     p.add_argument("--duration", type=float, default=120.0, help="whole session, s (several catches)")
@@ -170,9 +173,16 @@ def main():
         calib = dict(calib, width=robot.cam_size[0], height=robot.cam_size[1], params=list(calib["params"][:6]) + [calib["params"][6] * k_])
     cam = CameraModel.from_json(calib)
     ball = calib["ball"]  # the colour thresholds the camera was calibrated with
-    policy = load_policy(a.ckpt)
     kin, kin_cam = Kinematics(), Kinematics()
-    obs_b = BounceObsBuilder(kin, target=a.bounce[0]) if a.bounce else ObsBuilder(kin)
+    if a.controller == "mpc" and a.bounce:
+        raise SystemExit("--controller mpc balances only (the bouncing MPC runs in the sim env: tools/eval_bounce.py)")
+    if a.controller == "mpc":
+        from albert.mpc import MPCController
+        policy = MPCController(a.mpc or None)
+        print("controller: MPC", a.mpc or "(defaults)")
+    else:
+        policy = load_policy(a.ckpt)
+    obs_b = BounceObsBuilder(kin, target=a.bounce[0]) if a.bounce else ObsBuilder(kin, paddle_acc=a.controller == "mpc")
     if a.bounce:
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
     gains = {} if a.edge_gains else dict(kp=KP, kd=KD)
@@ -584,6 +594,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     if go is not None:  # the ball is on the blade: go
                         mode, n_catch, t_start_bal, last_seen = "balance", n_catch + 1, t, t
                         act_prev = np.zeros(5)
+                        if a.controller == "mpc":  # a new balancing: from the arm's current targets, pulled back to the start pose
+                            policy.reset(q_target=q_target, pull_to=q_home)
                         t0_ = recent[0][0] - recent[-1][0]
                         obs_b.start(recent[0][0], go[0] + go[1] * t0_, recent[-1][0], go[0])  # the fitted line's ends
                         recent = []

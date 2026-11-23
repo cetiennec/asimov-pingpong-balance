@@ -24,3 +24,4 @@ outputs/*
 !outputs/albert_bounce_v2/
 outputs/**/last.pt
 data/lerobot/
+.cache/
