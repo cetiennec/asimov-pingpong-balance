@@ -106,17 +106,17 @@ def main():
     p.add_argument("--video", default=None, help="also render one robot-matched episode per target into this mp4")
     a = p.parse_args()
     print("| policy | camera | lean | target apex | success | time kept | bounces/s | apex (mean +- std) | CV | apex within +-25 % "
-          "| ball from centre | peak joint speed (rad/s) | blade speed p99 | camera frames out of image |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "| ball from centre | peak joint speed (rad/s) | blade speed p99 | camera frames out of image | action change |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     with ProcessPoolExecutor(a.workers) as ex:
         for ck in a.ckpts:
             for cam in a.cameras:
               for grav in a.leans:
                 for T in a.targets:
                     r = evaluate(ex, ck, T, grav, a.episodes, a.seconds, cam)
-                    print(f"| {ck.split('/')[-2]} | {cam} | {grav} | {100 * T:.0f} cm | {r['success']:.0f} % | {r['time']:.1f} s | {r['bounces']:.2f} "
+                    print(f"| {ck.split('/')[-2] if '/' in ck else ck} | {cam} | {grav} | {100 * T:.0f} cm | {r['success']:.0f} % | {r['time']:.1f} s | {r['bounces']:.2f} "
                           f"| {100 * r['apex']:.1f} +- {100 * r['apex_std']:.1f} cm | {r['apex_std'] / r['apex']:.2f} | {r['within']:.0f} % "
-                          f"| {r['dist']:.1f} cm | {' '.join(f'{x:.1f}' for x in r['qd'])} | {r['vb']:.2f} m/s | {r['lost']:.0f} % |",
+                          f"| {r['dist']:.1f} cm | {' '.join(f'{x:.1f}' for x in r['qd'])} | {r['vb']:.2f} m/s | {r['lost']:.0f} % | {r['da']:.3f} |",
                           flush=True)
     if a.video:
         import imageio

@@ -47,11 +47,15 @@ class BounceParams:
     t_launch: float = 0.12         # s: a resting ball gets an impact this far ahead
     vp_max: float = 0.35           # m/s: upward blade speed at impact, clipped
     k_energy: float = 1.0          # m/s of extra upward blade speed per m of apex shortfall, integrated over the apexes
+    stroke: str = "sine"           # "sine": rhythmic stroke phase-locked to the impact; "hit": height/speed rows at t_i
+    psi: float = 0.6               # rad: stroke phase at the impact (0: fastest upward, > 0: decelerating upstroke)
+    a_max: float = 0.015           # m: stroke amplitude bound
+    w_sine: float = 3e4            # weight of the stroke reference (every step)
     vp_bias_max: float = 0.2
     # arm, per channel (normal x, y; centre x, y, z): first-order lag after the delay (ARX fit, 2026-11-22 arm, sim)
     alpha: tuple = (0.31, 0.25, 0.3, 0.3, 0.16)
     gain: tuple = (1.0, 0.95, 0.9, 0.9, 0.95)
-    delay: int = 3
+    delay: int = 4                 # command delay modelled (eval: 1-4 steps; 4 tuned slightly better than 3)
     # QP
     horizon: int = 25
     blocks: tuple = (1, 1, 1, 2, 2, 3, 3, 4, 4, 4)
@@ -201,6 +205,14 @@ class BounceMPC:
         v_p = float(np.clip((vz_out + p.e * v_in[2]) / (1 + p.e) + self.vp_bias, 0.0, p.vp_max))
         return t_i, n_xy, v_p
 
+    def _sine_ref(self, tk, t_i, v_p):
+        """Blade height reference: z0 + A sin(w (t - t_i) + psi), w the bounce frequency of the target apex. At the impact the
+        blade rises at v_p = A w cos(psi) and decelerates (psi > 0: the passively stable part of the upstroke)."""
+        p = self.p
+        w = G / (2 * np.sqrt(2 * G * self.target)) * 2 * np.pi
+        A = float(np.clip(v_p / (w * np.cos(p.psi)), 0.0, p.a_max))
+        return self.nom[2] + A * np.sin(w * (tk - t_i) + p.psi)
+
     def __call__(self, obs):
         p, o = self.p, np.asarray(obs, np.float64)
         if o[27] > 0:  # the target apex is in the observation
@@ -272,6 +284,9 @@ class BounceMPC:
                 umax, wdu = p.dn_max, p.w_dn
             elif i < 4:  # centre, horizontal: no QP, a slow pull in the IK below
                 continue
+            elif p.stroke == "sine":  # centre height: a sinusoid at the bounce frequency, phase-locked to the impact
+                ref, w = self._sine_ref(tk, t_i, v_p), np.full(N + 1, p.w_sine)
+                umax, wdu = p.dc_max, p.w_dc
             else:  # centre height: nominal, except that it rises at v_p through the impact height at t_i
                 ref = np.full(N + 1, self.nom[2]); w = np.where(win, p.w_z_win, p.w_z)
                 if rows_imp is not None:
