@@ -1,111 +1,156 @@
 ---
 license: mit
 tags:
-- reinforcement-learning
 - robotics
 - humanoid
+- reinforcement-learning
+- sim-to-real
 - mujoco
 - ppo
-- sim-to-real
+- asimov-1
 library_name: pytorch
 pipeline_tag: reinforcement-learning
+datasets:
+- cetiennec/asimov-pingpong-albert
 ---
 
-# Asimov 1: ping-pong ball balancing on a paddle
+# Ping-pong ball balancing for the Asimov 1
 
-A humanoid ([Asimov 1](https://github.com/menloresearch/asimov-1) by Menlo Research, 25 DoF, no gripper) balances a ping-pong
-ball on a table-tennis paddle held in its right wrist, seen by its own head camera. Trained with PPO in MuJoCo, run on a
-real Asimov 1 ("Albert"), on its gantry and **standing on its own feet without the gantry's support**. Inspired by
-[zecice/so101-pingpong-balance](https://github.com/zecice/so101-pingpong-balance) (SO-101 arm).
+Your [Asimov 1](https://github.com/menloresearch/asimov-1) keeps a ping-pong ball on a table-tennis paddle held in its right
+hand, using only its head camera. Print a holder, calibrate, run one command.
 
-| On Albert | balancing in 60 s | longest catch |
-|---|---|---|
-| 2026-11-19, gantry, first Kalman policy | 11.5 s in 22 s | — |
-| 2026-11-19, gantry, `albert_perturb` (arm lag in training) | 37 s | 33 s |
-| 2026-11-20, gantry, `albert_v2A` (sim matched to the robot) | 43.5 s | 43 s (ended by a gantry move) |
-| **2026-11-20, free-standing, rope slack, `albert_v2A`** | **57 s** | **46 s** |
+<video src="https://huggingface.co/cetiennec/asimov-pingpong-balance/resolve/main/videos/albert_head_camera.mp4" controls></video>
 
-<video src="https://huggingface.co/cetiennec/asimov-pingpong-balance/resolve/main/videos/5_albert_freestand_sim.mp4" controls></video>
+*What the robot sees: Albert, an Asimov 1, balancing with `albert_v3_final` (57 s of a 60 s run). Faces blurred.*
+
+**Try it in your browser first**: [the simulator](https://huggingface.co/spaces/cetiennec/asimov-pingpong-balance) ·
+**Real runs** (head camera, joints, actions): [the dataset](https://huggingface.co/datasets/cetiennec/asimov-pingpong-albert)
+
+## What you need
+
+- An **Asimov 1** with menlo-sdk set up (`menlo setup`), and a **gantry** or a rope to hang it from for the first runs.
+- A **table-tennis paddle** with red rubber and a **white 40 mm ping-pong ball**.
+- Two printouts for the calibration (A4, at 100 %): the **camera-calibration stencil**
+  [`albert/calibration_spots_A4.pdf`](albert/calibration_spots_A4.pdf) (9 spots to mark on the paddle) and, optionally,
+  the **checkerboard** [`data/checkerboard_9x6.png`](data/checkerboard_9x6.png).
+- The **paddle holder**, 3D-printed from [`hardware/paddle_holder.stl`](hardware/paddle_holder.stl): PETG, PLA+ or PA12,
+  lying on its flat face, 6 walls or 100 % infill. It plugs into the right wrist cup, held by 4 x M4 x 10 screws through the
+  cup's threads; the paddle's handle is held with 3 zip ties (4.8 mm) over a 1-2 mm rubber strip.
+- A **Mac** (Apple silicon or Intel; Linux works too) on the robot's Wi-Fi, with [uv](https://docs.astral.sh/uv/)
+  (`brew install uv`). uv installs Python 3.12 and everything else.
+
+## Quick start on your Mac (5 minutes, no robot)
+
+```bash
+uvx --from huggingface_hub hf download cetiennec/asimov-pingpong-balance --local-dir asimov-pingpong && cd asimov-pingpong
+uv sync --extra albert                                     # about 1 minute
+tools/get_asimov_model.sh                                  # Menlo's robot model, next to this folder
+uv run python -m albert.run_policy --sim --hand --duration 60 --video demo.mp4
+open demo.mp4
+```
+
+This runs the whole pipeline on a simulated Albert: rendered head camera, ball detector, ball predictor, policy, arm.
+`--hand` puts the ball back when it falls, rolling, the way a person would; expect a few drops at first, then long catches
+(about 50 s of balancing in 60 s). `demo.mp4` shows the run from outside and through the head camera.
+
+## On your robot, from your Mac
+
+0. **Connect.** Run `uv run menlo setup` once to save your robot. In Asimov Manager → Asimov Edge parameters, set
+   **`udp-state-host` to your Mac's IP address**: the robot streams its joint states to one computer only. Check with
+   `uv run python -m albert.status` (read-only: mode, faults, temperatures, and a photo from the head camera).
+1. **Mount the paddle.** Print the holder, plug it into the right wrist cup, screw it in, zip-tie the paddle, red side up.
+2. **Calibrate** (about 30 minutes the first time, 5 after a fall): flat pose, camera, latency.
+   Step by step: **[docs/calibration.md](docs/calibration.md)**.
+3. **First run, hanging from the gantry** (rope taut, E-Stop in reach):
+   ```bash
+   uv run python -m albert.run_policy --supported --gantry --duration 60 --log logs/first.csv
+   ```
+   The arm goes to its starting pose, the head looks at the paddle and the blade is levelled. **Put the ball on the blade**:
+   balancing starts by itself and waits again whenever the ball falls. At the end the robot is handed back to Menlo's balance
+   controller.
+4. **Standing on its own.** Leave out `--gantry`: the legs are held in a stance that keeps the robot upright under joint
+   control. Start with the rope taut and lower it until slack when the script asks.
+
+Everything runs on the Mac: the camera stream and the joint states come over Wi-Fi, the arm targets go back at 50 Hz.
+For steadier timing you can later run the same scripts on the robot's own computer, started from the Mac
+([`albert/ONBOARD.md`](albert/ONBOARD.md)).
+
+Each run writes a log (`logs/<name>.csv`, 50 Hz), the camera detections, the robot recording and the raw head camera.
+`uv run python -m tools.session_stats logs/first.csv` sums it up.
+
+**Safety, built in.** The robot is never left limp: on a normal end, Ctrl+C, an error, a dropped ssh session or a lean beyond
+the watchdog's limit, the arm glides to its rest pose and the robot is handed to Menlo's balance controller. Scripts that
+wait for you keep the robot's setpoints alive.
+
+## Controllers
+
+| | |
+|---|---|
+| **`albert_v3_final`** (default) | PPO policy trained in a simulation matched to Albert: its measured arm, its camera's noise and latency, leaning on the gantry or standing, with pushes, flicks and shoves |
+| `albert_v4` | the same, fine-tuned on Albert's arm as measured on 2026-11-22: `--ckpt outputs/albert_v4/best.pt` |
+| MPC | a model-predictive controller, no training: often smoother on a real arm, worth a try if the paddle oscillates. `--controller mpc` ([how it works](docs/mpc.md)) |
+
+On Albert (60 s runs, the ball put back by hand after a fall):
+
+| date | controller | balancing in 60 s | longest catch |
+|---|---|---|---|
+| 2026-11-20 | `albert_v2A`, standing on its own | 57 s | 46 s |
+| 2026-11-22 | `albert_v3_final` | 57.2 s | 56.3 s |
+| 2026-11-22 | `albert_v4` | 45.5 s | 31.3 s |
+| 2026-11-23 | MPC, on the gantry | 56.9 s | 55.6 s |
+| 2026-11-23 | MPC | 59.8 s | 59.8 s |
+
+Results depend a lot on the calibration of the day: the same policy kept the ball 6 to 57 s on the same afternoon.
+
+## Without a robot
+
+```bash
+uv run python -m albert.run_policy --sim --hand --duration 30               # the full pipeline, simulated
+uv run python -m albert.run_policy --sim --freestand --truth-ball           # standing without support
+uv run python -m tools.eval_albert outputs/albert_v3_final/best.pt mpc      # success rates in the robot-matched sim
+```
+
+Use a policy in your own code:
+
+```python
+from asimov_pp.ppo import load_policy
+policy = load_policy("outputs/albert_v3_final/best.pt")   # numpy, ~7 us per call
+action = policy(obs)   # 40 observations (ball on the blade, gravity, gyro, arm joints, last actions) -> 5 arm joint steps
+```
 
 ## How it works
 
 ```
-head camera (1280x720, 22 fps) --> ball detector (white ball on the red blade, searched only around the blade; a ball merged
-                                         |  with a bright background is split off; expected size and predicted position checked)
-                                         |  ray from the calibrated camera, intersected with the blade plane (arm model + IMU)
-joints + IMU (200 Hz) ----> arm model --> Kalman predictor: replays each frame at its capture time (~105 ms old), predicts
-                                         |  the ball NOW from the blade tilt, down-weights outliers, learns the blade's flat error
-                                         v
-                              policy (2 x 256 MLP) --> right-arm joint targets, 50 Hz --> Albert's motors
-safety: lean watchdog every 20 ms; any error / Ctrl+C / ssh drop --> arm glides home --> stand() -> balance() (never DAMP)
+head camera (~22 fps) --> ball detector: white ball on the red blade, in the blade's region only
+                             |  ray from the calibrated camera, intersected with the blade (arm model + IMU)
+joints + IMU (200 Hz) ----> Kalman predictor: each frame replayed at its capture time (~105 ms old);
+                             |  predicts where the ball is now from the blade's tilt and motion
+                             v
+               policy or MPC --> 5 right-arm joint targets, 50 Hz --> motors
 ```
 
-- **Ball detector:** colour thresholds and blob shape tests, no neural network; diagram and results in
-  [`docs/detector.md`](docs/detector.md).
-- **Observation (40):** ball position / velocity on the blade (predictor), gravity in the blade frame, gyro, accelerometer,
-  arm angles and velocities, gait clock (zeros when standing), last 3 actions. **Action (5):** right-arm joint increments
-  (x 0.03 rad) at 50 Hz.
-- **Sim matched to the robot:** the arm is identified on a real session (`tools/sysid_arm.py`: gains, damping, friction,
-  34 ms delay); the camera noise is Albert's (1.5 mm jitter, up to 10 % detections 1-3 cm off, dropped frames, flat error);
-  the body leans anywhere between the gantry's 7 deg and the free-standing 12 deg.
-- **Standing without the gantry:** under joint control Menlo's balance controller is off, so the legs are held stiff in a
-  *centred stance* (hip -0.50, knee 0.55, ankle -0.21 rad) found in a free-standing simulation (`albert/sim_freestand.py`):
-  Albert's own stand pose puts the centre of mass at the toes and tips over. Take over with the gantry rope taut, then slack.
+The policies were trained with PPO in MuJoCo on a curriculum (balance, then disturbances), in a simulation matched to the
+real robot: the arm's delay, gains and friction identified on Albert, the camera's jitter, outliers and dropped frames,
+and the body's lean on the gantry and standing. To retrain, see `train_albert.sh` (CPU only, about 1 h on 32 cores).
 
-## Checkpoints (`outputs/`)
-
-| folder | what |
-|---|---|
-| **`albert_v3_final`** | **default.** v2A fine-tuned across the gantry and free-standing leans (sim, free-standing: 70 % vs 65 %, ball 2.1 vs 2.7 cm off-centre) |
-| `albert_v2A` | trained on the sim matched to Albert (identified arm, tuned predictor, realistic camera); ran on Albert: 57 s / 60 free-standing |
-| `albert_v2B` | same, smoother-arm reward |
-| `albert_bounce_v2` | bounce, fine-tuned for Albert's 2026-11-22 arm and onboard camera: the default of `albert.run_policy --bounce` (gantry only; not run on the robot yet; in the full sim pipeline ~0.5 s and 1-3 bounces per drop, [`docs/bounce.md`](docs/bounce.md)) |
-| `albert_bounce` | **bounce stage** (sim only): keeps the ball bouncing to a target apex of 4-15 cm, 43 inputs. With Albert's camera model 3-4 s (12-15 bounces); with the true ball state 14-16 s of 20. [`docs/bounce.md`](docs/bounce.md) |
-| `albert_perturb`, `albert_balance` | first Albert policies (Kalman predictor, 40-100 ms arm delay) |
-| `albert_move` | walking stage (sim only, weak; Albert cannot walk with an external arm controller yet) |
-| `cam_*`, `balance` / `perturb` / `move` | generic Asimov 1, head-camera model or ideal ball state, stages 1-3 (sim: 92-100 %) |
-| `albert_*_v1..v3`, `*_balance`, `albert_v3` | intermediate runs |
-
-Each folder: `best.pt`, `last.pt`, `args.json` (exact training arguments), `log.csv`, `train.log`.
-
-```python
-from asimov_pp.ppo import load_policy
-policy = load_policy("outputs/albert_v3_final/best.pt")   # numpy inference, ~7 us per call
-action = policy(obs)                                       # obs: 40 floats -> 5 floats in [-1, 1]
-```
-
-## Repository
+## Files
 
 | | |
 |---|---|
-| `asimov_pp/` | MuJoCo model builder, environment (curriculum, domain randomization, camera model), Kalman predictor, PPO |
-| `albert/` | the real robot through menlo-sdk: `run_policy.py`, calibrations (camera, arm offsets, latency), free-standing (`stand_test.py`, `sim_freestand.py`), simulated robots, safety (`common.py`). Guides: `albert/README.md`, `albert/ONBOARD.md` |
-| `tools/` | arm system identification, predictor tuning, session statistics, robot-matched evaluation, a mock robot that runs the real-robot code paths |
-| `hardware/` | paddle holder (`paddle_holder.py` → `.stl`; v5 follows the flared handle, has a flat print face and no sharp inside corners; v4 kept) |
-| `data/` | run logs of the sessions on Albert (CSV at 50 Hz: ball estimate, arm, actions; `*_frames.csv`: every camera detection). As a LeRobot dataset: [cetiennec/asimov-pingpong-albert](https://huggingface.co/datasets/cetiennec/asimov-pingpong-albert) (`tools/export_lerobot.py`). Runs since 2026-11-20 also record the raw head camera, exported with `--video` (kept local: it shows people) |
-| `videos/` | simulation videos |
-| `tests/` | ball restitution drop test, 3D predictor error (`python tests/test_ball_bounce.py`) |
-| `train_*.sh` | training commands (`train_bounce.sh`: the bounce stage's curriculum) |
+| `albert/` | everything that runs on the robot: `run_policy.py`, the calibrations (`*.json` are Albert's), `onboard.sh`, safety |
+| `asimov_pp/` | the simulation: MuJoCo model, environment, ball predictor, PPO |
+| `outputs/` | the policies: `best.pt`, the training arguments, logs |
+| `hardware/` | the paddle holder (`paddle_holder.stl`, and `paddle_holder.py` to change it) |
+| `docs/` | [calibration](docs/calibration.md), [ball detector](docs/detector.md), [MPC](docs/mpc.md), [bounce stage](docs/bounce.md) and [bouncing MPC](docs/bounce_mpc.md) (private branch `bounce`, sim only) |
+| `tools/` | robot-matched evaluation, session statistics, arm identification, dataset export |
 
-Not included: Menlo's Asimov 1 MJCF and meshes (expected in `../supermimic_ws/asimov-1/sim-model`), the wrist-cup mesh made
-from Menlo's CAD (`assets/ASV1_300_12B_wristframe.stl`), raw robot recordings and camera images.
-
-## Run
-
-```bash
-uv sync --extra albert
-uv run python -m albert.run_policy --sim --hand --duration 30          # the whole pipeline on a simulated Albert
-uv run python -m albert.run_policy --sim --freestand --truth-ball      # standing without support, simulated
-uv run python -m tools.eval_albert outputs/albert_v3_final/best.pt     # robot-matched sim evaluation
-uv run python -m tools.eval_bounce outputs/albert_bounce/best.pt       # bounce stage, robot-matched (docs/bounce.md)
-uv run python -m albert.run_policy --sim --bounce 0.03 0.03 --hand --cam-latency 0.105   # bounce, whole pipeline in sim
-```
-
-On the robot: `albert/README.md` (calibrations, gantry, free-standing), `albert/ONBOARD.md` (running on Albert's Pi).
+Menlo's robot model is not included: `tools/get_asimov_model.sh` fetches it from
+[menloresearch/asimov-1](https://github.com/menloresearch/asimov-1).
 
 ## Limitations
 
-- No walking with the paddle on the robot: menlo-sdk's joint control switches Menlo's walking policy off.
-- The camera pose, arm offsets and neck zero shift when the robot falls; a fiducial marker on the paddle is planned to remove
-  most calibrations.
-- The simulated body is prescribed (the arm's reaction on the torso is ignored), except in `albert/sim_freestand.py`.
+- No walking while balancing: menlo-sdk's joint control turns Menlo's walking policy off.
+- A fall shifts the camera: recalibrate it (step 5 of the calibration) after any fall.
+- Trained on one robot. If yours differs a lot, identify its arm and retrain (calibration step 8), or use the MPC.
+
+Inspired by [zecice/so101-pingpong-balance](https://github.com/zecice/so101-pingpong-balance) (SO-101 arm). MIT license.
