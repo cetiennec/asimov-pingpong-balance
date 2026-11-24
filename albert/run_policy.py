@@ -48,7 +48,8 @@ import numpy as np
 from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
-                           PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw)
+                           PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw,
+                           uses_paddle_acc)
 from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
@@ -84,6 +85,9 @@ def main():
     p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
                         "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
+    p.add_argument("--controller", default="policy", choices=("policy", "mpc"),
+                   help="policy: the PPO checkpoint (--ckpt); mpc: the model-predictive controller (albert/mpc.py), run on Albert since 2026-11-23")
+    p.add_argument("--mpc", default="", help="--controller mpc: parameters, 'key=value,...' or a JSON file (albert/mpc.py MPCParams)")
     p.add_argument("--sim", action="store_true", help="run on the simulated Albert")
     p.add_argument("--supported", action="store_true", help="confirms Albert hangs from its gantry")
     p.add_argument("--duration", type=float, default=120.0, help="whole session, s (several catches)")
@@ -99,8 +103,8 @@ def main():
     p.add_argument("--camera-video", default=None, help="raw head-camera frames (halved, H.264) for the LeRobot dataset; default: "
                    "<log>_camera.mp4 (+ _camera.csv: frame times), '' to skip")
     p.add_argument("--lerobot", action=argparse.BooleanOptionalAction, default=None,
-                   help="after the run, rebuild the local LeRobot dataset with the camera (default: on for real runs on the Mac; "
-                        "on Albert's Pi onboard.sh does it on the Mac)")
+                   help="after the run, rebuild the local LeRobot dataset with the camera (face blur over every run: minutes). "
+                        "Default off; later: python -c 'from tools.export_lerobot import export_after_run; export_after_run()'")
     p.add_argument("--truth-ball", action="store_true", help="--sim only, debugging: use the true ball position, not the camera")
     p.add_argument("--kick", type=float, default=0.0, help="--sim only: flick the ball every 3 s with this speed (m/s)")
     p.add_argument("--freestand", action="store_true", help="--sim only: Albert standing on the floor (no gantry), legs held by PD")
@@ -170,11 +174,22 @@ def main():
         calib = dict(calib, width=robot.cam_size[0], height=robot.cam_size[1], params=list(calib["params"][:6]) + [calib["params"][6] * k_])
     cam = CameraModel.from_json(calib)
     ball = calib["ball"]  # the colour thresholds the camera was calibrated with
-    policy = load_policy(a.ckpt)
     kin, kin_cam = Kinematics(), Kinematics()
-    obs_b = BounceObsBuilder(kin, target=a.bounce[0]) if a.bounce else ObsBuilder(kin)
+    if a.controller == "mpc" and a.bounce:
+        raise SystemExit("--controller mpc balances only (the bouncing MPC runs in the sim env: tools/eval_bounce.py)")
+    if a.controller == "mpc":
+        from albert.mpc import MPCController
+        policy = MPCController(a.mpc or None)
+        print("controller: MPC", a.mpc or "(defaults)")
+    else:
+        policy = load_policy(a.ckpt)
     if a.bounce:
+        obs_b = BounceObsBuilder(kin, target=a.bounce[0])
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
+    else:
+        paddle_acc = a.controller == "mpc" or uses_paddle_acc(a.ckpt)  # the predictor the controller was made with
+        obs_b = ObsBuilder(kin, paddle_acc=paddle_acc)
+        print("ball predictor:", "tilt + paddle acceleration (KF_PARAMS_ACC)" if paddle_acc else "tilt only (KF_PARAMS)")
     gains = {} if a.edge_gains else dict(kp=KP, kd=KD)
     q_lo = np.array([kin.m.jnt_range[kin.m.joint(j).id][0] for j in ARM_JOINTS]) * 0.97
     q_hi = np.array([kin.m.jnt_range[kin.m.joint(j).id][1] for j in ARM_JOINTS]) * 0.97
@@ -205,8 +220,7 @@ def main():
         save_logs()
         from albert.frame_recorder import close_all
         close_all()
-    import platform
-    if a.lerobot if a.lerobot is not None else (not a.sim and platform.machine() not in ("aarch64", "armv7l")):
+    if a.lerobot:
         from tools.export_lerobot import export_after_run
         export_after_run(os.path.dirname(os.path.abspath(a.log)))  # Albert is with Menlo's balance controller by now
 
@@ -584,6 +598,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     if go is not None:  # the ball is on the blade: go
                         mode, n_catch, t_start_bal, last_seen = "balance", n_catch + 1, t, t
                         act_prev = np.zeros(5)
+                        if a.controller == "mpc":  # a new balancing: from the arm's current targets, pulled back to the start pose
+                            policy.reset(q_target=q_target, pull_to=q_home)
                         t0_ = recent[0][0] - recent[-1][0]
                         obs_b.start(recent[0][0], go[0] + go[1] * t0_, recent[-1][0], go[0])  # the fitted line's ends
                         recent = []

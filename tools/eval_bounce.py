@@ -51,7 +51,11 @@ def episode(args):
     import mujoco
     from asimov_pp.env import BalanceEnv, Task
     from asimov_pp.ppo import load_policy
-    pol = load_policy(ckpt)
+    if ckpt.startswith("bmpc"):  # the bouncing MPC (albert/bounce_mpc.py), 'bmpc' or 'bmpc:key=value,...'
+        from albert.bounce_mpc import BounceMPC
+        pol = BounceMPC(HOME_Q, target, ckpt[5:] if ckpt.startswith("bmpc:") else None)
+    else:
+        pol = load_policy(ckpt)
     e = BalanceEnv(Task(max_steps=int(seconds / 0.02)), seed=20_000 + seed, **env_kwargs(target, grav, camera=camera))
     o = e.reset(); dist, qd, vb, lost, seen = [], [], [], 0, 0
     n_cam = [0, 0]
@@ -61,8 +65,13 @@ def episode(args):
         det = orig(); n_cam[0] += 1; n_cam[1] += det is None
         return det
     e._cam_detect = counted
+    da, a_prev = [], None
     while True:
-        o, _, term, trunc, info = e.step(np.clip(pol(o), -1, 1))
+        a = np.clip(pol(o), -1, 1)
+        if a_prev is not None:
+            da.append(float(np.mean(np.abs(a - a_prev))))
+        a_prev = a
+        o, _, term, trunc, info = e.step(a)
         rel, _ = e.ball_in_blade(); dist.append(np.hypot(*rel[:2]))
         qd.append(np.abs(e.d.qvel[e.v_adr]))
         v = np.empty(6); mujoco.mj_objectVelocity(e.m, e.d, mujoco.mjtObj.mjOBJ_GEOM, e.blade_geom, v, 0)
@@ -70,7 +79,8 @@ def episode(args):
         if term or trunc:
             t = e.t * 0.02
             return dict(ok=not term, t=t, bounces=info["n_bounces"] / t, apexes=info["apexes"], dist=float(np.mean(dist)),
-                        qd=np.max(qd, 0), vb=float(np.percentile(vb, 99)), lost=n_cam[1] / max(n_cam[0], 1))
+                        qd=np.max(qd, 0), vb=float(np.percentile(vb, 99)), lost=n_cam[1] / max(n_cam[0], 1),
+                        da=float(np.mean(da)) if da else 0.0)
 
 
 def evaluate(ex, ckpt, target, grav, episodes, seconds, camera="albert"):
@@ -80,7 +90,8 @@ def evaluate(ex, ckpt, target, grav, episodes, seconds, camera="albert"):
                 bounces=np.mean([r["bounces"] for r in res]), apex=ap.mean() if len(ap) else np.nan,
                 apex_std=ap.std() if len(ap) else np.nan, within=100 * np.mean(np.abs(ap - target) < 0.25 * target) if len(ap) else 0,
                 dist=100 * np.mean([r["dist"] for r in res]), qd=np.max([r["qd"] for r in res], 0),
-                vb=np.mean([r["vb"] for r in res]), lost=100 * np.mean([r["lost"] for r in res]))
+                vb=np.mean([r["vb"] for r in res]), lost=100 * np.mean([r["lost"] for r in res]),
+                da=np.mean([r["da"] for r in res]))
 
 
 def main():
@@ -95,17 +106,17 @@ def main():
     p.add_argument("--video", default=None, help="also render one robot-matched episode per target into this mp4")
     a = p.parse_args()
     print("| policy | camera | lean | target apex | success | time kept | bounces/s | apex (mean +- std) | CV | apex within +-25 % "
-          "| ball from centre | peak joint speed (rad/s) | blade speed p99 | camera frames out of image |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "| ball from centre | peak joint speed (rad/s) | blade speed p99 | camera frames out of image | action change |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     with ProcessPoolExecutor(a.workers) as ex:
         for ck in a.ckpts:
             for cam in a.cameras:
               for grav in a.leans:
                 for T in a.targets:
                     r = evaluate(ex, ck, T, grav, a.episodes, a.seconds, cam)
-                    print(f"| {ck.split('/')[-2]} | {cam} | {grav} | {100 * T:.0f} cm | {r['success']:.0f} % | {r['time']:.1f} s | {r['bounces']:.2f} "
+                    print(f"| {ck.split('/')[-2] if '/' in ck else ck} | {cam} | {grav} | {100 * T:.0f} cm | {r['success']:.0f} % | {r['time']:.1f} s | {r['bounces']:.2f} "
                           f"| {100 * r['apex']:.1f} +- {100 * r['apex_std']:.1f} cm | {r['apex_std'] / r['apex']:.2f} | {r['within']:.0f} % "
-                          f"| {r['dist']:.1f} cm | {' '.join(f'{x:.1f}' for x in r['qd'])} | {r['vb']:.2f} m/s | {r['lost']:.0f} % |",
+                          f"| {r['dist']:.1f} cm | {' '.join(f'{x:.1f}' for x in r['qd'])} | {r['vb']:.2f} m/s | {r['lost']:.0f} % | {r['da']:.3f} |",
                           flush=True)
     if a.video:
         import imageio
