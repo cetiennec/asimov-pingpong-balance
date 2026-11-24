@@ -1,7 +1,12 @@
 # Bounce stage (simulation only)
 
 Albert keeps the ping-pong ball **bouncing** on the paddle instead of balancing it. Trained in the same robot-matched MuJoCo
-sim as `albert_v3_final`, warm-started from it. Nothing here has run on the real robot.
+sim as `albert_v3_final`, warm-started from it. On Albert: one gantry run so far (B1, 2026-11-23, see below).
+
+**Where it stands (2026-11-24).** The PPO bounce policy is well ahead of the bouncing MPC (below). In the whole simulated
+pipeline (rendered camera, real detector, predictor, policy) the ball used to be kept 0.5 s per drop; after the detector
+and predictor fixes of 2026-11-24 one drop is kept bouncing for the rest of a 90 s session (single runs, a multi-seed check
+is pending). On Albert, the next robot day must show the same detector working on real images (motion blur, the room).
 
 ## What changed
 
@@ -121,10 +126,11 @@ camera, then 8 cm with the true ball state. Each segment is the longest of 6 epi
 | `asimov_pp/ppo.py`, `train.py` | asymmetric actor-critic (`--privileged-critic`), `--stage bounce --bounce lo hi --estimator kf3`, warm start 40 -> 43 inputs |
 | `train_bounce.sh` | the curriculum |
 | `tools/eval_bounce.py` | the tables above, `--video` |
-| `tests/test_ball_bounce.py`, `tests/test_kf3.py` | restitution drop test; predictor error (run as scripts or with pytest) |
+| `tests/test_ball_bounce.py`, `tests/test_kf3.py`, `tests/test_refine_ball.py` | restitution drop test; predictor error; silhouette fit and `state_at` (run as scripts or with pytest) |
+| `tools/bounce_detect_eval.py` | the detector alone on rendered frames with known truth (`--refine`, `--calibrated`, `--save-crops`) |
 | `outputs/albert_bounce` | the policy (43 inputs), `args.json`, `log.csv`, `train.log` (stages a-d and the evaluation) |
 
-## On Albert: `run_policy --bounce` (2026-11-22, not run on the robot yet)
+## On Albert: `run_policy --bounce` (2026-11-22)
 
 ```bash
 python -m albert.run_policy --supported --gantry --bounce 0.025 0.03      # Albert on its gantry (rope taut)
@@ -189,13 +195,86 @@ That's well under the training env's 2.5-2.8 s. The gap is perception on real im
 in-air search, and 22 % of detections are rejected by the predictor's gate. Once the predictor drifts after a hit, its hint
 points the in-air search to the wrong place, and the catch is lost.
 
-**Worth doing on the next robot day** (cheap, and it measures what limits this):
-- Record a few drops with `--bounce` and the raw camera. The frame log (in-air flag, radius, radius scale) shows whether
-  Albert's detector finds a ball in the air against the room, and how noisy its radius is. Both are only assumed so far.
-- Drop the ball on the still paddle from 30 cm (arm at home, no policy): the rebound height checks the sim's restitution
-  (0.83-0.90, expect 21-24 cm).
-- Keep `--bounce 0.025 0.03` (small, short flights); stop if the arm moves more than in balancing.
+## Policy or bouncing MPC?
 
-**Next in sim:** train with the rendered camera's errors (radius bias, in-air misses) rather than the analytic model; a
-detector search that doesn't depend on the predictor (motion between frames); and a launch from rest with a stiffer arm
-command (or Menlo's gains).
+The PPO policy. [`docs/bounce_mpc.md`](bounce_mpc.md) (2026-11-23, 32 episodes of 20 s per row): with the true ball state
+the policy keeps the ball 10-15 s (38-69 % full episodes), the MPC 2-5 s (3-19 %), with apexes short of the target and twice
+as irregular; with Albert's camera model 2.7-4.2 s against ~1 s. The MPC is limited by the arm's vertical bandwidth and the
+gravity load the kinematic model ignores; it is not worth trying on Albert. Everything below uses `albert_bounce_v2`.
+
+## 2026-11-24: closing the perception gap (sim)
+
+The whole pipeline in sim (`run_policy --sim --bounce 0.03 0.03 --hand`, 90 s, seed 3, rendered 1280 x 720 camera) kept the
+ball 0.5 s per drop against 2.5-2.8 s in the training env. To find out what the detector gets wrong, the simulated camera now
+records the true ball with each frame (`SimAlbert._frame_truth`), and the frame log gets the detection against it at the
+capture time (`cap_*` columns, sim only). Two diagnostics switch parts of the perception to the truth: `SIM_EXACT_CAM=1` (the
+rendered camera instead of the sim's calibration of it), `SIM_TRUE_DET=1|both|centre|radius` (a perfect detection at the
+capture time, with the camera's timing kept). `tools/bounce_detect_eval.py` renders still balls at known heights and runs
+the detector alone.
+
+**What was wrong**, in the order found:
+
+| | effect (sim) | fix |
+|---|---|---|
+| The colour blob is a cap of the ball: lit from above, its lower part is below the brightness threshold | radius 0.97 x true on the blade, 0.88 x at 6-12 cm up: the ball 2.5-4.5 cm too far; centre up to 11 px too high | `ball_camera.refine_ball`: a circle fitted to the blob's silhouette at full resolution (threshold halved so the shaded side counts; refit in a narrowing band, so the terminator inside and pale clutter outside drop out) |
+| A ball off the optical axis images ~1/cos larger (3-10 % here) | 1-3 cm of distance, varying with the ball's place in the image | `ball_3d(off_axis=True)` |
+| The radius scale measured "at rest" took frames of the dropped ball still bouncing | scale 1.15-1.2: perfect detections 5 cm off | measured only on a ball at the same pixel (< 2 px) for 6 frames |
+| `air_roi`: the box of the 25 cm column was dropped when its top was above the image | the in-air search covered the blade only: balls 4-8 cm up missed in half the frames | the column projected at 6 heights and clipped once |
+| The in-air search's hint took the predictor's ball now back over the 105 ms latency in free flight | 40-200 px off across a bounce (a 3 cm bounce lasts 0.16 s) | `BallKF3D.state_at(t)`: the filter's own history at the capture time (10-20 px) |
+| The predictor was told 2.6 px of centre noise | with the sim's calibration (13 mm, 2.5 deg off the rendered camera; reprojection 0.5 px) the detections carry a few-mm bias that changes with the arm's pose: the gate threw out 23-43 % of good frames near the blade | `--det-noise 8 1.2` (default in bounce mode): the predictor leans on its flight / impact model across frames |
+
+Detector alone (`bounce_detect_eval`, exact camera, 200 still balls): 3D error 25-45 mm -> 2-5 mm up to 12 cm above the
+blade (14 mm above that), pixel centre 3-11 px -> 0.5-1.7 px, ball found in 94-100 % of frames.
+
+**Whole pipeline** (90 s sessions, target 3 cm, the simulated hand drops the ball from 6 cm after each loss; time kept per
+drop. Single runs: the numbers move by ~30 % between runs, a 6-seed check on HF Jobs is pending):
+
+| detector | predictor told | camera model | kept per drop | bounces | 3D detection error (median) |
+|---|---|---|---|---|---|
+| before (2026-11-22) | 2.6 px | sim's calibration | 0.5 s | 1.3 | 21 mm |
+| before | 2.6 px | exact | 0.7 s | 2.1 | 16 mm |
+| before | 8 px | sim's calibration | 1.1 s | 5.1 | 24 mm |
+| refined, all fixes | 2.6 px | sim's calibration | 1.4-2.1 s | 7-10 | 3 mm |
+| refined, all fixes | 2.6 px | exact | 3.9-5.1 s | 19-26 | 2 mm |
+| refined, all fixes | 4 px | sim's calibration | 2.3 s | 11 | 3 mm |
+| refined, all fixes | 6 px | sim's calibration | 11 s | 55 | 3 mm |
+| **refined, all fixes** | **8 px** | **sim's calibration** | **84 s: the whole session after the first drop** | **485** (apex 3.5 +- 0.5 cm) | 3 mm |
+| refined, all fixes | 8 px | sim's calibration, seed 4 | the whole session | 2 x 256 | |
+| refined, all fixes, target 5 cm | 8 px | sim's calibration | the whole session | 2 x 175 (apex 7.2 +- 0.6 cm) | |
+| perfect (truth at capture) | 2 mm (tight) / 8 px | | 5.7 s / 84 s | 29 / 459 | 0 |
+| old pixel centre, true radius | 2.6 px | exact | 1.5 s | 6.1 | |
+
+Both halves are needed: the old detector with the 8 px predictor keeps 1.1 s, the new detector with 2.6 px 1.4-2.1 s.
+The 8 px setting relies on the predictor's model of flight and impacts, which is exact in sim (same restitution, drag, no
+spin): on Albert it is only as good as the real paddle's restitution and the arm model. `mock_real --bounce` (the real-robot
+code path, threads) runs clean (no DAMP prompt, no detector errors); it renders the sim camera but uses Albert's calibration,
+so its time kept is not comparable.
+
+## What Albert showed (B1, 2026-11-23, gantry, `logs/onboard/B1_bounce*`)
+
+45 s, 8 catches of 0.3-1.2 s (0.6 s mean), the old detector. The camera recording (halved, compressed) shows:
+- **Most catches started on a ball held by a hand** (pressed on the paddle, or carried down), not on a drop: the start test
+  ("tracked for 3 frames, moving or above 1 cm") fires on a hand-held ball. Only one catch (frames 362-375) looks like a drop.
+- **A ball resting on the paddle was estimated 1-6 cm above it** (`kf_h`), so it looked "in the air" to that test. The radius
+  scale (0.98 median) was measured with the old rule (no stillness check).
+- **Radius noise on a resting ball: 1.5-1.8 px (3-4 %, ~1.2 cm of distance)** in the online in-air measure, against 1.2 px
+  assumed. An upper bound: the paddle was moving a little.
+- **The real camera blurs a ball in flight into a streak** (the sim renders none): a circle fit on a streak over-estimates
+  the radius. And the grey carpet and people's clothes pass the halved brightness threshold of `refine_ball`; a hand next
+  to the ball merged with it in one stretch (frames 556-560). On the recording `refine_ball` is not better than the online
+  radius (2-5 % noise), but the recording is halved and compressed: it needs full-resolution frames (`--ball-crops`).
+
+## Next robot day (gantry only, `--bounce 0.025 0.03`, stop if the arm moves more than in balancing)
+
+1. **Restitution:** arm at home, no policy, drop the ball on the still paddle from 30 cm (a ruler behind), a few times: the
+   rebound should be 21-24 cm (sim 0.83-0.90). If it is lower, `BOUNCE_DAMPING` (sim) and `BallKF3D(restitution)` change.
+2. **Drops with the new detector, full-resolution crops:** `--bounce 0.025 0.03 --ball-crops logs/B2_crops` (the frame log
+   gets `det_air`, `r_scale`, `accepted`). First the ball **at rest** on the paddle for 2-3 s, hands away (the radius scale
+   needs it still), then **drop it from ~5 cm onto the centre, hands away at once**. 5-10 drops. Not a held ball.
+3. The same with `--no-refine` (the old radius) and with `--det-noise 2.6 1.2`, a few drops each, to compare on Albert.
+4. Copy back `logs/onboard/B2*` and the crops: offline, `refine_ball` vs the online radius on full-resolution frames,
+   in-air detections against the room, motion blur.
+
+**Next in sim:** motion blur in the rendered camera (the real one streaks a falling ball) and a blur-aware radius (the
+streak's width, not its length); a start test that needs a free fall (descending, above 2 cm) rather than any motion;
+then retrain with the predictor told 8 px, and the 6-seed check of the table above.

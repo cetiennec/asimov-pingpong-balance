@@ -329,22 +329,42 @@ def air_roi(cam, head_pos, head_R, blade_c, blade_R, radius, height, margin_px=2
     """Bounce mode: bounding box of the column above the blade (its disc grown to `radius`, from the blade up to `height` m
     along its normal), where a bouncing ball can be; clipped to the image (the top of a high bounce leaves it). None if the
     blade is not in front of the camera."""
-    lo = blade_roi(cam, head_pos, head_R, blade_c, blade_R, radius, margin_px, step)
-    hi = blade_roi(cam, head_pos, head_R, blade_c + blade_R[:, 2] * height, blade_R, radius, margin_px, step)
-    if lo is None and hi is None:
+    # the disc at several heights, projected together and clipped once: the top of a 25 cm column is often above the image,
+    # and a box of it alone would be empty (a box per height, dropped when empty, lost the column: sim, balls 4-8 cm up
+    # outside the search region in half the frames)
+    ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+    disc = radius * (np.cos(ang)[:, None] * blade_R[:, 0] + np.sin(ang)[:, None] * blade_R[:, 1])
+    px = []
+    for hh in np.linspace(0.0, height, 6):
+        for p in blade_c[None, :] + blade_R[:, 2] * hh + disc:
+            uv, depth = cam.project(p, head_pos, head_R)
+            if depth > 0.05 and np.all(np.isfinite(uv)):
+                px.append(uv)
+    if not px:
         return None
-    boxes = [b for b in (lo, hi) if b is not None]
-    return min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)
+    px = np.array(px)
+    x0, y0 = np.floor((px.min(0) - margin_px) / step).astype(int) * step
+    x1, y1 = np.ceil((px.max(0) + margin_px) / step).astype(int) * step
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(cam.w, x1), min(cam.h, y1)
+    if x1 - x0 < 8 * step or y1 - y0 < 8 * step:
+        return None
+    return int(x0), int(y0), int(x1), int(y1)
 
 
-def ball_3d(cam, det, head_pos, head_R, centre_px_std=2.6, radius_px_std=1.2):
+def ball_3d(cam, det, head_pos, head_R, centre_px_std=2.6, radius_px_std=1.2, off_axis=True):
     """Bounce mode: a detection (x, y, radius px) -> ball centre in 3D (the arm model's frame) and its 3x3 covariance: the
     ray through the image centre, the distance from the apparent radius (estimator.detection_to_3d; the noise defaults are
-    the training's, asimov_pp/env.py CAM_CENTRE_PX / CAM_RADIUS_PX)."""
+    the training's, asimov_pp/env.py CAM_CENTRE_PX / CAM_RADIUS_PX). off_axis: correct the radius for the ball's angle off
+    the optical axis (5-10 % at the edge of the blade's column: ~2-4 cm of distance)."""
     from asimov_pp.estimator import detection_to_3d
     o, d = cam.ray(det[:2], head_pos, head_R)
     fx = cam._intr(cam.p[6])[0]
-    return detection_to_3d(o, d, det[2], fx, centre_px_std, radius_px_std)
+    r = det[2]
+    if off_axis:  # a ball off the optical axis images as an ellipse ~1/cos (across) and 1/cos^2 (radially) bigger than on it
+        Rc, _, _ = cam._cam()
+        c = float(np.clip(d @ (head_R @ Rc[:, 2]), 0.3, 1.0))
+        r = r / (0.5 * (1.0 / c + 1.0 / c ** 2))
+    return detection_to_3d(o, d, r, fx, centre_px_std, radius_px_std)
 
 
 def detect_roi(rgb, ball, roi, **kw):
@@ -379,3 +399,77 @@ def ball_on_blade_cov(cam, px, head_pos, head_R, blade_c, blade_R, sigma_px=2.0)
         J.append((np.asarray(a) - np.asarray(b)) / 4.0)
     J = np.array(J).T  # d(u, w) / d(pixel x, y)
     return np.asarray(uw), sigma_px ** 2 * J @ J.T
+
+
+def _circle_fit(x, y):
+    """Algebraic (Kasa) least-squares circle through points -> (cx, cy, r)."""
+    A = np.c_[x, y, np.ones_like(x)]
+    b = x * x + y * y
+    (p, q, c), *_ = np.linalg.lstsq(A, b, rcond=None)
+    cx, cy = p / 2, q / 2
+    return cx, cy, float(np.sqrt(max(c + cx * cx + cy * cy, 1e-9)))
+
+
+def refine_ball(rgb, det, ball=BALL_WHITE, inside_px=1.0, outside_px=2.0, iters=5, shade=0.5, r_hint=None):
+    """Bounce mode: a coarse detection (x, y, radius px, from the 1/step grid) -> its centre and radius at full resolution,
+    from the ball's silhouette rather than its colour blob's area. A ball lit from above has its lower part in shade, below
+    the colour threshold: the blob is a cap of the disc, so its area gives a radius 3-12 % short (sim: worse the higher the
+    ball, ~4 cm too far at 10 cm above the blade) and its centroid sits too high. Here a circle is fitted to the blob's
+    boundary at full resolution (colour threshold lowered by `shade`, so the shaded side is in), starting from the coarse
+    circle and refitting on the points in a narrowing band around it, down to inside_px inside (the shading boundary, the
+    terminator, lies inside the disc) and outside_px outside (something pale merged with the ball): the fit converges on the
+    silhouette.
+    r_hint: the radius expected from the predictor (px): the crop and the checks use the larger of it and the coarse radius
+    (a ball a few cm above the blade found by the on-blade search has its top clipped by the blade region: 0.6 x the radius).
+    Returns (x, y, radius) or None (fit failed, or far from the coarse detection)."""
+    img = np.asarray(rgb)
+    x0, y0, r0 = det
+    if r_hint is not None and np.isfinite(r_hint):
+        r0 = max(r0, 0.9 * float(r_hint))
+    R = int(np.ceil(2.5 * r0)) + 3  # the coarse centre can be ~half a radius off (on the blade, the blade region clips the top)
+    xa, ya = max(0, int(x0) - R), max(0, int(y0) - R)
+    xb, yb = min(img.shape[1], int(x0) + R + 1), min(img.shape[0], int(y0) + R + 1)
+    if xb - xa < 8 or yb - ya < 8:
+        return None
+    h, sat, val = _hsv(img[ya:yb, xa:xb], 1)
+    ball = dict(ball, min_val=ball["min_val"] * shade)  # the ball's shaded side counts too (sim: pixel centre 3-11 -> 0.5-2 px)
+    if ball["color"] == "white":
+        col = (sat <= ball["max_sat"]) & (val >= ball["min_val"])
+    else:
+        col = (h >= ball["hue"][0]) & (h <= ball["hue"][1]) & (sat >= ball["min_sat"]) & (val >= ball["min_val"])
+    col = ndimage.binary_opening(col)
+    lab, n = ndimage.label(col)
+    if n == 0:
+        return None
+    cx, cy = x0 - xa, y0 - ya
+    Y, X = np.ogrid[:col.shape[0], :col.shape[1]]
+    near = (X - cx) ** 2 + (Y - cy) ** 2 <= (0.6 * r0) ** 2  # the blob under the coarse detection's centre
+    counts = np.bincount(lab[near & col], minlength=n + 1); counts[0] = 0
+    if counts.max() == 0:
+        return None
+    blob = ndimage.binary_fill_holes(lab == int(np.argmax(counts)))
+    edge = blob & ~ndimage.binary_erosion(blob)
+    # points on the crop's border are where the image (or the crop) cuts the ball, not its silhouette
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = False
+    ys, xs = np.nonzero(edge)
+    if len(xs) < 12:
+        return None
+    xs, ys = xs.astype(float), ys.astype(float)
+    # start from the full-resolution blob (its centroid and the radius of its area; the coarse circle if the blob is much bigger
+    # than the ball: merged with something pale), keep the edge points in a band around the current circle, refit, and narrow
+    # the band: points off the silhouette (the terminator inside, anything pale merged outside) drop out
+    by, bx = np.nonzero(blob)
+    fr = float(np.sqrt(len(bx) / np.pi))
+    fx, fy = (float(bx.mean()), float(by.mean())) if fr < 1.5 * r0 else (cx, cy)
+    fr = 1.05 * fr if fr < 1.5 * r0 else 1.08 * r0
+    for k in range(iters):
+        band = 0.4 * r0 * 0.5 ** k
+        d = np.hypot(xs - fx, ys - fy) - fr
+        keep = (d > -max(inside_px, band)) & (d < max(outside_px, band))
+        if keep.sum() < 12:
+            return None
+        fx, fy, fr = _circle_fit(xs[keep], ys[keep])
+    fr += 0.5  # boundary pixels are the blob's outermost ones: the edge is half a pixel further out
+    if not (0.8 * r0 <= fr <= 1.6 * r0) or np.hypot(fx - cx, fy - cy) > 0.8 * r0:
+        return None
+    return float(fx + xa), float(fy + ya), float(fr)

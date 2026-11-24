@@ -39,13 +39,14 @@ import argparse
 import os
 import bisect
 import csv
+import json
 import sys
 import threading
 import time
 
 import numpy as np
 
-from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi
+from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov, blade_roi, debug_image, detect, detect_roi, refine_ball
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
                            PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw,
@@ -55,6 +56,7 @@ from asimov_pp.ppo import load_policy
 
 LOST_AFTER_S = 0.5
 BOUNCE_CKPTS = ("outputs/albert_bounce_v2/best.pt", "outputs/albert_bounce/best.pt")  # the first that exists
+REST_FRAMES = 6  # bounce mode: the radius scale is measured on a ball seen at the same pixel (< 2 px) for this many frames
 AIR_HEIGHT = 0.25  # bounce mode: the detector searches up to this far above the blade (m)
 
 
@@ -82,6 +84,23 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", default=None,
                    help="policy (default: outputs/albert_v3_final/best.pt; with --bounce: outputs/albert_bounce_v2/best.pt)")
+    p.add_argument("--no-refine", dest="refine", action="store_false",
+                   help="bounce mode: keep the 1/4-resolution blob's centre and radius (default: refined on the ball's silhouette "
+                        "at full resolution, ball_camera.refine_ball; sim: 3D detection error 25-45 -> 2-5 mm)")
+    p.add_argument("--no-hint-history", dest="hint_history", action="store_false",
+                   help="bounce mode: the in-air search's hint from the predictor's ball now taken back in free flight (the old way) "
+                        "instead of the predictor's history at the frame's capture time")
+    p.add_argument("--ball-crops", default=None, metavar="DIR",
+                   help="bounce mode: save a full-resolution PNG crop around the ball (or where the predictor expects it) for each "
+                        "frame, named <capture time>_<x0>_<y0>_<blade|air|miss>.png, to check the detector offline (the camera "
+                        "recording is halved and compressed)")
+    p.add_argument("--ball-crops-max", type=int, default=3000)
+    p.add_argument("--det-noise", type=float, nargs=2, default=(8.0, 1.2), metavar=("CENTRE", "RADIUS"),
+                   help="bounce mode: the detection's pixel noise (std, px) the 3D predictor is told. Default 8 px for the centre, "
+                        "3x the training's 2.6: the predictor then leans on its flight / impact model across frames, and the "
+                        "camera calibration's few-mm bias (varying with the arm's pose) no longer gets good frames gated out "
+                        "(sim, whole pipeline, 3 cm target: 2.6 px 1.4-2.1 s per drop, 4 px 2.3 s, 6 px 11 s, 8-10 px the whole "
+                        "90 s session)")
     p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
                         "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
@@ -169,6 +188,9 @@ def main():
     calib = load_calibration(sim=a.sim)
     if a.sim and a.freestand:  # the camera this sim renders, exactly (the sim calibration was fitted with the head elsewhere)
         calib = robot.exact_calibration(calib)
+    elif a.sim and _os.environ.get("SIM_EXACT_CAM", "") not in ("", "0"):  # diagnostics: the rendered camera, not its calibration
+        from albert.sim_robot import SIM_CAMERA_FILE
+        calib = dict(calib, **{k: v for k, v in json.loads(SIM_CAMERA_FILE.read_text()).items() if k in ("width", "height", "params")})
     if a.sim and getattr(robot, "cam_size", None) and robot.cam_size[0] != calib["width"]:  # the sim renders bigger (bounce)
         k_ = robot.cam_size[0] / calib["width"]
         calib = dict(calib, width=robot.cam_size[0], height=robot.cam_size[1], params=list(calib["params"][:6]) + [calib["params"][6] * k_])
@@ -209,7 +231,10 @@ def main():
             csv.writer(fh).writerows([["t", "t_capture", "det_u", "det_w", "mode", "accepted", "kf_u", "kf_w", "kf_vu", "kf_vw",
                                        "bias_u", "bias_w", "g_u", "g_w"] + (["det_x", "det_y", "det_z", "det_r_px", "det_air", "r_scale", "hint_px_x", "hint_px_y", "kf_h"]
                                           + (["true_h", "true_px_x", "true_px_y"] if a.sim else []) if a.bounce else [])
-                                      + (["true_u", "true_w"] if a.sim else [])] + frame_rows)
+                                      + (["true_u", "true_w"] if a.sim else [])
+                                      + (["cap_true_x", "cap_true_y", "cap_true_z", "cap_true_px_x", "cap_true_px_y", "cap_true_r_px",
+                                          "cap_true_dist", "cap_det_x", "cap_det_y", "cap_det_z", "cap_px_x", "cap_px_y", "cap_r_px_raw"]
+                                         if a.sim and a.bounce else [])] + frame_rows)
         with open(a.log, "w", newline="") as fh:
             csv.writer(fh).writerows([hdr] + rows)
         print("log:", a.log, flush=True)
@@ -343,6 +368,11 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     dbg.append((debug_image(img, ball, step=4), uw, t_cap))
 
         fx = cam._intr(cam.p[6])[0]
+        det_stats = {"coarse_blade": 0, "coarse_air": 0, "refine_failed": 0}  # bounce mode, for the end report
+        n_crops = [0]
+        if a.ball_crops:
+            _os.makedirs(a.ball_crops, exist_ok=True)
+        rest_px = []  # bounce mode, waiting: the last detections on the blade (t, x, y), to tell a ball at rest
         r_scale = []  # bounce mode: measured / expected apparent radius of the ball resting on the blade (lens, blob threshold)
         shared = {"mode": "wait"}  # the control loop's mode, for the detector thread
         last_px, frame_t = {"t": None, "px": None}, {"t": 0.0}  # bounce mode: the last detection's pixel and capture time
@@ -352,11 +382,14 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             back over the latency), or None."""
             try:
                 x = obs_b.kf.state()
-            except (TypeError, IndexError):
-                x = None
+                past = obs_b.kf.state_at(frame_t["t"]) if a.hint_history else None
+            except (TypeError, IndexError, ValueError):
+                x, past = None, None
+            if past is not None:  # the predictor's own history at the capture time (through the bounces)
+                return past[0][:3]
             if x is None:
                 return None
-            L = a.cam_latency
+            L = a.cam_latency  # the ball now, taken back in free flight (wrong across a bounce: 40-200 px off, sim)
             return x[:3] - x[3:] * L + 0.5 * np.array([0.0, 0.0, -9.81]) * L * L
 
         def air_hints():
@@ -391,22 +424,46 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         det = detect_roi(img, ball, aroi, step=step, on_blade=False, r_px=ah["r_px"], expect=last_px["px"],
                                          gate_px=5.0 * ah["r_px"])
                     out.update(det=det, air=det is not None)
-            else:  # the radius as the in-air search measures it: the on-blade one varies 0.7-0.9 x (the blade mask clips the
-                # ball's shaded edge; sim 2026-11-22), the in-air one is steady (0.87-0.94 x, the colour threshold): scaled below
+            elif not a.refine:  # the radius as the in-air search measures it: the on-blade one varies 0.7-0.9 x (the blade
+                # mask clips the ball's shaded edge; sim 2026-11-22), the in-air one is steady (0.87-0.94 x): scaled below
                 d2 = detect_roi(img, ball, aroi, step=step, on_blade=False, r_px=det[2], expect=det[:2], gate_px=max(det[2], 4.0))
-                if d2 is None:
-                    det = None
-                else:
-                    det = (det[0], det[1], d2[2])
-                    out["det"] = det
-                    if shared["mode"] == "wait" and uw is not None:  # resting on the blade at a known distance: radius scale
-                        o, _ = cam.ray(det[:2], hp, hR)
-                        r_exp = fx * BALL_R / np.linalg.norm(b_c + b_R @ np.array([uw[0], uw[1], BLADE_HT + BALL_R]) - o)
-                        r_scale.append(det[2] / r_exp); del r_scale[:-30]
+                det = None if d2 is None else (det[0], det[1], d2[2])
+                out["det"] = det
+            if det is not None and a.refine:  # centre and radius from the ball's silhouette at full resolution (refine_ball)
+                det_stats["coarse_air" if out["air"] else "coarse_blade"] += 1
+                det = refine_ball(img, det, ball, r_hint=ah0.get("r_px"))
+                det_stats["refine_failed"] += det is None
+                out["det"] = det
+            still = False
+            if det is not None and shared["mode"] == "wait" and uw is not None and not out["air"]:
+                rest_px.append((frame_t["t"], det[0], det[1])); del rest_px[:-REST_FRAMES]
+                pp = np.array([r_[1:] for r_ in rest_px])
+                still = (len(rest_px) == REST_FRAMES and rest_px[-1][0] - rest_px[0][0] < (REST_FRAMES - 1) / 12.0
+                         and np.abs(pp - pp.mean(0)).max() < 2.0)  # not still bouncing after the drop: the same pixel for a while
+            elif shared["mode"] == "wait":
+                rest_px.clear()
+            if still:
+                # resting on the blade at a known distance: the radius scale (lens, threshold), as a distance ratio. Only once
+                # the ball is still: a dropped ball bouncing on the blade made it 1.15-1.2 (sim), 5 cm off in 3D
+                rest = b_c + b_R @ np.array([uw[0], uw[1], BLADE_HT + BALL_R])
+                o, _ = cam.ray(det[:2], hp, hR)
+                z_raw, _ = ball_3d(cam, det, hp, hR, *a.det_noise)
+                r_scale.append(np.linalg.norm(rest - o) / np.linalg.norm(z_raw - o)); del r_scale[:-30]
+            if a.ball_crops and n_crops[0] < a.ball_crops_max:  # full-resolution crops for checking the detector offline
+                cxy = det[:2] if det is not None else ah0.get("expect")
+                if cxy is not None:
+                    from PIL import Image
+                    R_ = int(3 * (det[2] if det is not None else ah0.get("r_px", 30)))
+                    x_, y_ = int(cxy[0]), int(cxy[1])
+                    im_ = np.asarray(img)[max(0, y_ - R_):y_ + R_, max(0, x_ - R_):x_ + R_]
+                    if im_.size:
+                        Image.fromarray(im_).save(_os.path.join(a.ball_crops, f"{frame_t['t']:.4f}_{max(0, x_ - R_)}_{max(0, y_ - R_)}"
+                                                                f"_{'air' if out['air'] else 'blade' if det is not None else 'miss'}.png"))
+                        n_crops[0] += 1
             if det is not None:
                 last_px.update(t=frame_t["t"], px=(det[0], det[1]))
                 sc = float(np.median(r_scale)) if len(r_scale) >= 5 else 1.0
-                out["z3"], out["R3"] = ball_3d(cam, (det[0], det[1], det[2] / sc), hp, hR)
+                out["z3"], out["R3"] = ball_3d(cam, (det[0], det[1], det[2] / sc), hp, hR, *a.det_noise)
             return out
 
         def det_hints():
@@ -466,6 +523,25 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     frame_t["t"] = t_cap
                     res = find_ball(img, 4 if img.shape[1] >= 1280 else 3)
                     det_times.append(time.perf_counter() - t_d)
+                    if a.bounce:  # the perception's own error, at the capture time (sim truth vs detection, blade frame)
+                        tr = getattr(f, "truth", None)
+                        b_c, b_R = kin_cam.blade_frame()
+                        tdm = _os.environ.get("SIM_TRUE_DET", "")
+                        if tr is not None and tdm not in ("", "0") and tr["rel"][2] < 0.5:
+                            # diagnostics: a perfect detection at the capture time (the camera's timing and latency kept);
+                            # "centre": the true pixel centre with the detector's radius; "radius": the other way round
+                            if tdm == "both":  # perfect, with the detector's usual covariance
+                                res["z3"], res["R3"] = ball_3d(cam, (*tr["px"], tr["r_px"]), *kin_cam.head_pose(), *a.det_noise, off_axis=False)
+                            elif tdm == "1":
+                                res.update(z3=b_c + b_R @ tr["rel"], R3=np.eye(3) * 0.002 ** 2, det=(*tr["px"], tr["r_px"]), air=True)
+                            elif res.get("det") is not None:
+                                d0 = res["det"]; sc_ = float(np.median(r_scale)) if len(r_scale) >= 5 else 1.0
+                                dd_ = (tr["px"][0], tr["px"][1], d0[2] / sc_) if tdm == "centre" else (d0[0], d0[1], tr["r_px"])
+                                res["z3"], res["R3"] = ball_3d(cam, dd_, *kin_cam.head_pose(), *a.det_noise, off_axis=tdm == "centre")
+                        drel = b_R.T @ (res["z3"] - b_c) if res.get("z3") is not None else np.full(3, np.nan)
+                        dd = res.get("det")
+                        res["truth_row"] = ([*tr["rel"], *tr["px"], tr["r_px"], tr["dist"]] if tr else [np.nan] * 7) + [*drel] + (
+                            [dd[0], dd[1], dd[2]] if dd is not None else [np.nan] * 3)
                     det_out.update(res, t_cap=t_cap, frame=f)
             with det_lock:
                 return det_out["uw"], det_out["frame"], det_out["t_cap"], det_out["R"], det_out.get("z3"), det_out.get("R3"), det_out.get("det"), det_out.get("air")
@@ -652,7 +728,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                                       + ([*(z3 if z3 is not None else [np.nan] * 3), det_px[2] if det_px is not None else np.nan,
                                           bool(det_air), float(np.median(r_scale)) if r_scale else np.nan, *det_out.get("hint", (np.nan, np.nan)),
                                           (obs_b.height() or (np.nan,))[0]] + (sim_truth_px() if a.sim else []) if a.bounce else [])
-                                      + ([*robot.ball_truth()] if a.sim else []))
+                                      + ([*robot.ball_truth()] if a.sim else [])
+                                      + (list(det_out.get("truth_row", [np.nan] * 13)) if a.sim and a.bounce else []))
                 if a.sim:
                     if k == 100:
                         robot.place_ball(*a.place)  # the "hand" puts the ball on the blade after 2 s
@@ -688,6 +765,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             print(f"detector: {1000 * np.median(det_times):.1f} ms per frame (median), {1000 * np.percentile(det_times, 95):.1f} ms p95")
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total")
         if a.bounce and rows:
+            if a.refine:
+                print(f"detector: ball on the blade {det_stats['coarse_blade']}, in the air {det_stats['coarse_air']} frames; "
+                      f"silhouette fit rejected {det_stats['refine_failed']}")
             bounce_report(rows, a.sim)
         save_logs()  # before anything else moves the robot
         if a.stance and not a.sim:

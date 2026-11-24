@@ -392,6 +392,22 @@ class BallKF3D:
         """(x, y, z, vx, vy, vz) now (world), or None before the first detection."""
         return None if self.x is None else self.x.copy()
 
+    def state_at(self, t):
+        """The ball at a past time t (world state, 6, and its covariance) as the filter now sees it: its history (re-propagated
+        through the impacts after each accepted frame) at t, not the present state taken back in free flight, which misses a
+        bounce within the camera's latency (105 ms on Albert; a 3 cm bounce lasts 0.16 s). None if t is not in the history."""
+        hist = list(self.hist)
+        if self.x is None or not hist or t < hist[0][0] or hist[0][1] is None:
+            return None
+        k = max(i for i in range(len(hist)) if hist[i][0] <= t)
+        if hist[k][1] is None:
+            return None
+        x, P = hist[k][1].copy(), hist[k][2].copy()
+        lag = t - hist[k][0]
+        if 1e-4 < lag and k + 1 < len(hist):
+            x, P, _ = self._predict(x, P, hist[k + 1][3], lag)
+        return x, P
+
     def bias(self):
         """No flat-error states (BallKF has two): zeros, for the logs."""
         return np.zeros(2)

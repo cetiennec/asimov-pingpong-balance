@@ -36,9 +36,10 @@ _STAND_FW = {"L_Hip_Pitch": -0.15, "R_Hip_Pitch": 0.15, "L_Knee": 0.45, "R_Knee"
 
 
 class _Frame:
-    def __init__(self, img, t, arrival):
+    def __init__(self, img, t, arrival, truth=None):
         self.img, self.timestamp_ns, self.height, self.width = img, int(t * 1e9), img.shape[0], img.shape[1]
         self.received_at = arrival  # like menlo-sdk: when this script received it (sim clock)
+        self.truth = truth  # sim only (not in menlo-sdk): the ball at render time, for the perception logs
 
     def to_numpy(self):
         return self.img
@@ -196,7 +197,8 @@ class SimAlbert:
     # --- camera ---
     def _camera_tick(self):
         if self.t + 1e-9 >= self._next_frame_t:
-            self._frames.append((self.t, self._render_head()))
+            img = self._render_head()
+            self._frames.append((self.t, img, self._frame_truth()))
             self._next_frame_t += 1.0 / CAM_FPS
         while len(self._frames) > 1 and self._frames[1][0] <= self.t - self.cam_latency:
             self._frames.pop(0)
@@ -205,8 +207,22 @@ class SimAlbert:
         ready = [f for f in self._frames if f[0] <= self.t - self.cam_latency + 1e-9]
         if not ready:
             return None
-        t, img = ready[-1]
-        return _Frame(img, t, t + self.cam_latency)
+        t, img, truth = ready[-1]
+        return _Frame(img, t, t + self.cam_latency, truth)
+
+    def _frame_truth(self):
+        """The ball when the frame is rendered: relative to the blade (its frame, m), its true pixel centre and apparent radius
+        in the rendered image, and its distance from the camera (sim world)."""
+        rel, _ = self.env.ball_in_blade()
+        P = self.rd.xpos[self.rm.body("ball").id].copy()
+        pos, fwd = self._cam_pose
+        right = np.cross(fwd, [0.0, 0.0, 1.0]); right /= np.linalg.norm(right); up = np.cross(right, fwd)
+        d = P - pos; z = float(d @ fwd)
+        H, W = self.cam_size[1], self.cam_size[0]
+        f = H / 2 / np.tan(np.radians(self.rm.vis.global_.fovy) / 2)
+        dist = float(np.linalg.norm(d))
+        return dict(rel=np.asarray(rel, float).copy(), px=(W / 2 + f * (d @ right) / z, H / 2 - f * (d @ up) / z),
+                    r_px=f * BALL_R / np.sqrt(max(dist ** 2 - BALL_R ** 2, 1e-9)), dist=dist)
 
     def sync_render(self):
         e, rm, rd = self.env, self.rm, self.rd
@@ -227,6 +243,7 @@ class SimAlbert:
         hb = rm.body("neck_pitch_link").id
         hp, hR = rd.xpos[hb], rd.xmat[hb].reshape(3, 3)
         pos, fwd = hp + hR @ self.cam_pos_head, hR @ self.cam_dir_head
+        self._cam_pose = (pos.copy(), fwd.copy())
         cam = mujoco.MjvCamera(); cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         cam.distance = 0.5; cam.lookat[:] = pos + fwd * cam.distance
         cam.azimuth = np.degrees(np.arctan2(fwd[1], fwd[0])); cam.elevation = np.degrees(np.arcsin(fwd[2]))
