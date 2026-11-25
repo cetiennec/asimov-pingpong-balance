@@ -4,9 +4,9 @@ Albert keeps the ping-pong ball **bouncing** on the paddle instead of balancing 
 sim as `albert_v3_final`, warm-started from it. On Albert: one gantry run so far (B1, 2026-11-23, see below).
 
 **Where it stands (2026-11-24).** The PPO bounce policy is well ahead of the bouncing MPC (below). In the whole simulated
-pipeline (rendered camera, real detector, predictor, policy) the ball used to be kept 0.5 s per drop; after the detector
-and predictor fixes of 2026-11-24 one drop is kept bouncing for the rest of a 90 s session (single runs, a multi-seed check
-is pending). On Albert, the next robot day must show the same detector working on real images (motion blur, the room).
+pipeline (rendered camera, real detector, predictor, policy) the ball used to be kept 0.5 s per drop;
+after the detector and predictor fixes of 2026-11-24 it is kept 27.5 s per drop on average for a 3 cm target (median 8.5 s;
+84 of every 90 s bouncing) and 7.8 s for 5 cm (6 seeds, HF Jobs). On Albert, the next robot day must show the same detector working on real images (motion blur, the room).
 
 ## What changed
 
@@ -226,23 +226,36 @@ the detector alone.
 Detector alone (`bounce_detect_eval`, exact camera, 200 still balls): 3D error 25-45 mm -> 2-5 mm up to 12 cm above the
 blade (14 mm above that), pixel centre 3-11 px -> 0.5-1.7 px, ball found in 94-100 % of frames.
 
-**Whole pipeline** (90 s sessions, target 3 cm, the simulated hand drops the ball from 6 cm after each loss; time kept per
-drop. Single runs: the numbers move by ~30 % between runs, a 6-seed check on HF Jobs is pending):
+**Whole pipeline, 6 seeds** (HF Job `jobs/bounce-sweep-3ced5e5` in the train repo, 2026-11-25: 90 s sessions, seeds 3-8,
+the simulated hand drops the ball from 6 cm after each loss; "before" is the code of 2026-11-22, 65a1eff; "kept per drop"
+excludes the first, placed ball and is cut short by the end of the session, so the long-run means are lower bounds):
 
-| detector | predictor told | camera model | kept per drop | bounces | 3D detection error (median) |
-|---|---|---|---|---|---|
-| before (2026-11-22) | 2.6 px | sim's calibration | 0.5 s | 1.3 | 21 mm |
-| before | 2.6 px | exact | 0.7 s | 2.1 | 16 mm |
-| before | 8 px | sim's calibration | 1.1 s | 5.1 | 24 mm |
-| refined, all fixes | 2.6 px | sim's calibration | 1.4-2.1 s | 7-10 | 3 mm |
-| refined, all fixes | 2.6 px | exact | 3.9-5.1 s | 19-26 | 2 mm |
-| refined, all fixes | 4 px | sim's calibration | 2.3 s | 11 | 3 mm |
-| refined, all fixes | 6 px | sim's calibration | 11 s | 55 | 3 mm |
-| **refined, all fixes** | **8 px** | **sim's calibration** | **84 s: the whole session after the first drop** | **485** (apex 3.5 +- 0.5 cm) | 3 mm |
-| refined, all fixes | 8 px | sim's calibration, seed 4 | the whole session | 2 x 256 | |
-| refined, all fixes, target 5 cm | 8 px | sim's calibration | the whole session | 2 x 175 (apex 7.2 +- 0.6 cm) | |
-| perfect (truth at capture) | 2 mm (tight) / 8 px | | 5.7 s / 84 s | 29 / 459 | 0 |
-| old pixel centre, true radius | 2.6 px | exact | 1.5 s | 6.1 | |
+| setup | target | kept per drop: mean (median) | bouncing, of 90 s | bounces per drop | apex | estimate error |
+|---|---|---|---|---|---|---|
+| before | 3 cm | 0.5 s (0.4) | 14 s | 1.6 | 3.8 cm | 22 mm |
+| before | 5 cm | 0.6 s (0.4) | 12 s | 1.8 | 4.3 cm | 26 mm |
+| new detector, predictor told 2.6 px | 3 cm | 1.3 s (1.2) | 35 s | 5.5 | 3.8 cm | 11 mm |
+| new detector, 2.6 px | 5 cm | 0.9 s (0.9) | 31 s | 2.9 | 5.3 cm | 14 mm |
+| new detector, 6 px | 3 cm | 9.0 s (2.5) | 73 s | 43 | 3.8 cm | 5 mm |
+| new detector, 6 px | 5 cm | 2.5 s (1.4) | 51 s | 10 | 5.2 cm | 7 mm |
+| **new detector, 8 px (default)** | **3 cm** | **27.5 s (8.5)** | **84 s** | **111** | 4.0 cm | 4 mm |
+| **new detector, 8 px (default)** | **5 cm** | **7.8 s (2.1)** | **72 s** | **22** | 5.2 cm | 5 mm |
+| 8 px, exact camera | 3 cm | 52 s (56) | 85 s | 185 | 3.5 cm | 4 mm |
+| 8 px, exact camera | 5 cm | 56 s (77) | 85 s | 200 | 5.9 cm | 5 mm |
+
+The single runs of 2026-11-24 (seed 3: the whole session after the first drop) were the lucky end: the 6-seed mean is
+27.5 s per drop at 3 cm, 7.8 s at 5 cm. The rest of the gap to the exact camera is the camera calibration's error.
+Video: [`videos/7_albert_bounce_v2_pipeline_sim.mp4`](../videos/7_albert_bounce_v2_pipeline_sim.mp4) (3 cm, 40 s, one
+drop kept 33.9 s, 195 bounces).
+
+Single runs on the way (seed 3, 3 cm; they located the causes):
+
+| detector | predictor told | camera model | kept per drop | bounces |
+|---|---|---|---|---|
+| before | 2.6 px | sim's calibration | 0.5 s | 1.3 |
+| before | 8 px | sim's calibration | 1.1 s | 5.1 |
+| perfect (truth at capture) | 2 mm (tight) / 8 px | | 5.7 s / 84 s | 29 / 459 |
+| old pixel centre, true radius | 2.6 px | exact | 1.5 s | 6.1 |
 
 Both halves are needed: the old detector with the 8 px predictor keeps 1.1 s, the new detector with 2.6 px 1.4-2.1 s.
 The 8 px setting relies on the predictor's model of flight and impacts, which is exact in sim (same restitution, drag, no
@@ -277,4 +290,5 @@ so its time kept is not comparable.
 
 **Next in sim:** motion blur in the rendered camera (the real one streaks a falling ball) and a blur-aware radius (the
 streak's width, not its length); a start test that needs a free fall (descending, above 2 cm) rather than any motion;
-then retrain with the predictor told 8 px, and the 6-seed check of the table above.
+then retrain with the predictor told 8 px; a small network on crops if the real crops show blur or clutter defeating
+the colour detector.
