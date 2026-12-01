@@ -66,6 +66,8 @@ def main():
                    "acceleration from the arm's forward kinematics (KF_PARAMS_ACC); saved in args.json, run_policy follows it")
     p.add_argument("--cam-outliers", type=float, default=0.0, help="up to this share of camera detections 1-3 cm off")
     p.add_argument("--cam-drops", type=float, default=0.0, help="up to this share of frames lost (and gaps 0.15-0.4 s)")
+    p.add_argument("--cam-air-miss", type=float, default=0.0, help="bounce: up to this share of detections lost with the ball > 2 cm above the blade")
+    p.add_argument("--kf-noise-px", type=float, nargs=2, default=None, help="bounce: the predictor told this detection noise (centre, radius px; run_policy --det-noise, 8 1.2 on Albert)")
     p.add_argument("--tilt-bias", type=float, default=0.0, help="std of the arm model's flat error, unit g, per episode")
     p.add_argument("--stand-gravity2", type=float, nargs=3, default=None, help="second body lean: each episode between the two")
     p.add_argument("--min-std", type=float, default=0.25, help="on --init, raise the policy std to at least this (re-explore)")
@@ -83,7 +85,7 @@ def main():
                         cam_fps=a.cam_fps, cam_latency=a.cam_latency, home=a.home,
                         home_q=a.home_q, stand_gravity=a.stand_gravity, ball_start=a.ball_start,
                         estimator=a.estimator, act_latency=a.act_latency, arm_dyn=a.arm_dyn,
-                        cam_outliers=a.cam_outliers, cam_drops=a.cam_drops, tilt_bias=a.tilt_bias,
+                        cam_outliers=a.cam_outliers, cam_drops=a.cam_drops, cam_air_miss=a.cam_air_miss, kf_noise_px=a.kf_noise_px, tilt_bias=a.tilt_bias,
                         stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc)
     N, T = env.n_envs, a.steps
     ac = ActorCritic(env.obs_dim, env.act_dim, critic_dim=env.full_dim)

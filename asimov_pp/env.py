@@ -174,9 +174,9 @@ class BalanceEnv:
                  home_penalty: float = 0.05, smooth_penalty: float = 0.01, air_penalty: float = 0.0, camera_obs: bool = False,
                  cam_fps: tuple = CAM_FPS, cam_latency: tuple = CAM_LATENCY, home: str = "default", home_q=None, stand_gravity=None,
                  ball_start=(0.02, 0.03), estimator: str = "fd", act_latency=None,
-                 seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0,
+                 seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0,
                  tilt_bias: float = 0.0, stand_gravity2=None, bounce=None, p_rest: float = 0.3, privileged: bool = False,
-                 cam_noise_px=None, kf_paddle_acc: bool = False,
+                 cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False,
                  model: mujoco.MjModel | None = None):
         self.task = STAGES[task] if isinstance(task, str) else task
         self.domain_rand, self.ball_noise, self.max_latency, self.home_penalty = domain_rand, ball_noise, max_latency, home_penalty
@@ -196,6 +196,8 @@ class BalanceEnv:
         self.privileged = privileged
         # bounce stage camera: detection noise (centre, radius) in px; default CAM_CENTRE_PX, CAM_RADIUS_PX
         self.cam_noise_px = (CAM_CENTRE_PX, CAM_RADIUS_PX) if cam_noise_px is None else tuple(cam_noise_px)
+        # what the predictor is told (run_policy --det-noise, 8 px on Albert): default the true noise
+        self.kf_noise_px = None if kf_noise_px is None else tuple(kf_noise_px)
         # kf_paddle_acc: the Kalman filter also predicts with the blade's in-plane acceleration from the arm's motion (forward
         # kinematics in the torso frame, as Albert can compute it from its encoders), with KF_PARAMS_ACC. Off by default: the
         # policies up to albert_v3_final learnt with the filter that ignores it (train.py --kf-paddle-acc turns it on).
@@ -216,6 +218,8 @@ class BalanceEnv:
         # head camera as measured on Albert (albert_demo.csv): besides the noise below, a share of detections 1-3 cm off
         # (up to cam_outliers), dropped frames and occasional gaps of 0.15-0.4 s; and the arm model's flat off by a few degrees
         self.cam_outliers, self.cam_drops, self.tilt_bias = cam_outliers, cam_drops, tilt_bias
+        # bounce stage: up to this share of detections lost while the ball is > 2 cm above the blade (Albert B2-B8: about half)
+        self.cam_air_miss = cam_air_miss
         # frame-to-frame jitter of the detection (m): 1.2-1.5 mm on Albert (MAD), 0.5 mm in the first runs
         self._jitter = 0.0015 if (cam_outliers or cam_drops) else 0.0005
         # a standing body that leans (e.g. Albert on its gantry): orientation whose IMU reads stand_gravity (body frame)
@@ -460,6 +464,7 @@ class BalanceEnv:
         self._ball_obs = self._fd.update(self._bbuf[0])
         self._p_out = r.uniform(0, self.cam_outliers) if self.domain_rand else 0.0
         self._p_drop = r.uniform(0, self.cam_drops) if self.domain_rand else 0.0
+        self._p_air = r.uniform(0, self.cam_air_miss) if self.domain_rand else 0.0
         self._gap_until = -1.0
         self._g_bias = r.normal(0, self.tilt_bias, 2) if self.domain_rand else np.zeros(2)
         if self.camera_obs:
@@ -548,7 +553,8 @@ class BalanceEnv:
         d_cam = np.r_[(px - [CAM_W / 2, CAM_H / 2]) / CAM_F, 1.0]
         d = Rc @ (d_cam / np.linalg.norm(d_cam))
         from asimov_pp.estimator import detection_to_3d
-        z, Rz = detection_to_3d(o, d, r_m, CAM_F, sc + 0.1 * blur, sr + 0.04 * blur)
+        kc, kr = self.kf_noise_px or (sc, sr)
+        z, Rz = detection_to_3d(o, d, r_m, CAM_F, kc + 0.1 * blur, kr + 0.04 * blur)
         _, R = self.blade_frame()
         z = z + R[:, :2] @ self._bn["ou"]
         return z, Rz
@@ -628,6 +634,10 @@ class BalanceEnv:
             while self._cam_next <= now:
                 if self.estimator == "kf3":
                     det = self._cam_detect()
+                    if det is not None and self._p_air and r.uniform() < self._p_air:
+                        c_, R_ = self.blade_frame()
+                        if (self.d.xpos[self.ball_body] - c_) @ R_[:, 2] > BALL_R + 0.02:  # in the air: often unseen on Albert
+                            det = None
                     if det is None or (self._p_drop and r.uniform() < self._p_drop) or self._cam_next < self._gap_until:
                         if self._p_drop and r.uniform() < 0.25 * self._p_drop:
                             self._gap_until = self._cam_next + r.uniform(0.15, 0.4)
