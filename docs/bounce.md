@@ -333,3 +333,20 @@ detector's speed on the Pi is the main thing to fix.
    retrain `albert_bounce_v2` with them (17-22 fps, 105-170 ms, in-air misses) so it keeps bouncing when frames are missing.
 5. Balance first, then bounce (asked on 12-01): needs a launch move (a short upward flick) and the hand-over to the bounce
    policy mid-flight; build and check it in sim first.
+
+### 2026-12-01: v3 fine-tune for Albert's camera (HF Job 6b0efd2254072e8b7175058a, `jobs/bounce-v3-ad81161`)
+`albert_bounce_v3` = v2 fine-tuned 500 iterations (38 min) with 15-22 fps, 120-180 ms, up to 60 % of in-air detections lost,
+the predictor told 8 px, leans up to 16 deg, apex 2.5-5 cm. Whole sim pipeline, 6 seeds x 60 s, target 3 cm ("robot":
+`SIM_CAM_FPS=17 SIM_AIR_MISS=0.5 --cam-latency 0.165`):
+
+| Policy | Camera | Kept per drop (mean, median) | Bouncing of 60 s | Bounces per drop | Estimate error |
+|---|---|---|---|---|---|
+| v2 | nominal | 25.8 s, 24.2 | 52.8 s | 132 | 4.2 mm |
+| v2 | robot | 1.6 s, 1.1 | 7.6 s | 3.7 | 16.9 mm |
+| v3 | nominal | 9.2 s, 5.1 | 45.9 s | 44 | 4.7 mm |
+| v3 | robot | 1.6 s, 0.9 | 10.2 s | 3.9 | 15.5 mm |
+
+**v3 is no better with the robot's camera and worse with a good one: keep v2.** With the robot-like camera the ball
+estimate is 4x worse (16 vs 4 mm) and both policies keep the ball ~1-1.5 s per drop, like Albert in B8 (0.8 s, 5.4
+bounces): the sim now reproduces the robot, and the limit is the perception, not the policy. Next: rank fps vs latency vs
+in-air misses in sim (which one costs most), then fix that one on the Pi (detector speed, in-air detection).
