@@ -27,6 +27,8 @@ SIM_CAMERA_FILE = Path(__file__).resolve().parent / "sim_camera.json"
 SIM_STAND_GRAVITY = (0.1214, 0.0081, -0.9929)
 CAM_W, CAM_H, CAM_FOVY = 640, 360, 70.0
 CAM_FPS, CAM_LATENCY_S = 22.0, 0.105  # as measured on Albert (measure_latency.py)
+# B8 (2026-12-01, bounce mode on the Pi): the detector's 35-55 ms per frame cut the frame rate to ~17 fps; SIM_CAM_FPS sets it
+CAM_FPS = float(__import__("os").environ.get("SIM_CAM_FPS", CAM_FPS))
 TRUE_CAM_POS = np.array([0.099, 0.004, 0.048])  # in neck_pitch_link, on the face
 TRUE_CAM_PITCH_DOWN = np.deg2rad(15.0)         # extra downward tilt of the camera in the head
 

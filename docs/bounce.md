@@ -292,3 +292,44 @@ so its time kept is not comparable.
 streak's width, not its length); a start test that needs a free fall (descending, above 2 cm) rather than any motion;
 then retrain with the predictor told 8 px; a small network on crops if the real crops show blur or clutter defeating
 the colour detector.
+
+## 2026-12-01 robot day (B2-B8, gantry, `logs/onboard/B*`)
+
+**Before bouncing, balancing was broken and had to be fixed:** the Pi held another branch's newer code (onboard.sh
+synced newer-wins; it now always sends this checkout's code), and the paddle was no longer flat at home (arm zero offsets
+moved 8-10 deg since 11-24). `teach_flat` twice (with a phone level the second time), then `calibrate_camera` (4.6 mm
+mean, accepted). MPC balance came back; the bounce runs below are after that.
+
+| Run | Setup | Catches | Per catch | Notes |
+|---|---|---|---|---|
+| B2 | `--ball-crops` | 13+ | 0.5-1.7 s | 12 fps (crops on the Pi slow the loop); radius scale never measured |
+| B4 | no crops, armed start | 2 | 0.1-1.0 s | first multi-bounce catch on Albert (4 bounces); detector 37 ms/frame |
+| B5 | `--no-refine` | 0 | - | resting ball read 1-2.5 cm high: never armed; detector 56 ms (no faster) |
+| B6, B7 | armed start | 0 | - | never armed (ball read 4 cm off centre before the camera calibration; >1 cm high after) |
+| **B8** | **any drop (`--no-arm-rest`, now the default)** | **18** | **0.8 s, 5.4 bounces** | best 13 bounces in 1.5 s; 6.6 bounces/s; detector 52 ms/frame, 16.9 fps |
+
+B8's catches end two ways: 5/18 the ball drifts off the edge (to u-, w+), ~10/18 the predictor loses the ball in the air
+(last estimate 4-9 cm above the centre: not seen for 0.5 s). Paddle tilt rms 1.9-2.5 deg.
+
+**What Albert's perception really is in bounce mode** (B4/B8, the Pi): 17 fps, ~165 ms capture to use (sim: 22 fps, 105 ms),
+the detector 35-55 ms per frame (Mac 5 ms), and the ball above 2 cm found or accepted in about half the frames. In sim
+(`SIM_CAM_FPS=17 SIM_AIR_MISS=0.5 --cam-latency 0.165`, 2 seeds x 60 s, `--hand`) the policy stops bouncing and mostly
+holds the ball (1.2 bounces per catch, against 6-11 with the nominal camera): the sim degrades the right way, and the
+detector's speed on the Pi is the main thing to fix.
+
+### Next tests
+1. **Detector speed on the Pi, offline (no joint control):** record ~20 s of full-resolution frames with the ball bounced
+   by hand on the paddle (`albert.record_frames`), profile `find_ball` on the Pi, cut it to < 20 ms (likely: the in-air
+   search ROI at a coarser step, refine only in the air, no re-measure). Goal: 21 fps, ~140 ms.
+   **Done in code (12-01, not yet measured on the Pi):** the camera rotation cached, the in-air search region projected in
+   one go, the blade region grown with one distance transform (was ~9 dilations), the silhouette fit without the hue and
+   with a one-pass hole fill: Mac 4.1 -> 2.2 ms per frame (-47 %) on 60 rendered frames, outputs identical; in the whole
+   sim pipeline (which also converts each frame) 5.2 -> 4.1 ms (-21 %). On the Pi that is 52 -> ~28-41 ms: maybe not yet
+   21 fps. Check with the "detector: ... ms per frame" line of the next run. Checked after the change (12-01): sim bounce
+   (nominal and robot-like camera), sim balance (44 s of 60), mock_real --bounce (4 catches, no errors, no DAMP).
+2. **B9 = B8 with the faster detector**, 5-10 drops: compare catch length, bounces per catch, how catches end.
+3. **Restitution** (still not done): drop from 30 cm on the still paddle, rebound expected 21-24 cm.
+4. **Sim, then HF Jobs (ask first):** a few seeds with the robot-like camera to rank fixes (fps vs latency vs misses), then
+   retrain `albert_bounce_v2` with them (17-22 fps, 105-170 ms, in-air misses) so it keeps bouncing when frames are missing.
+5. Balance first, then bounce (asked on 12-01): needs a launch move (a short upward flick) and the hand-over to the bounce
+   policy mid-flight; build and check it in sim first.

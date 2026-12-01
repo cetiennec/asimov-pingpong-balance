@@ -52,8 +52,11 @@ def masks(rgb, ball=BALL_WHITE, step=2):
     if len(xs) == 0:  # no red blade in view
         return np.zeros_like(red), col, np.zeros_like(red)
     grow = max(2, int(0.15 * (xs.max() - xs.min() + 1)))  # ~ a ball radius (ball 40 mm, blade ~150 mm)
-    core = ndimage.binary_dilation(blade, iterations=2)  # the blade itself (+2 px): where the ball touches it
-    return ndimage.binary_dilation(blade, iterations=grow), col, core
+    # iterated dilation with the 3x3 cross = all cells within this taxicab distance: one distance transform instead of
+    # `grow` (~9) passes
+    dist = ndimage.distance_transform_cdt(~blade, metric="taxicab")
+    core = dist <= 2  # the blade itself (+2 px): where the ball touches it
+    return dist <= grow, col, core
 
 
 def _otsu(v, bins=32):
@@ -223,7 +226,10 @@ class CameraModel:
 
     def _cam(self, p=None):
         p = self.p if p is None else p
-        return Rotation.from_rotvec(p[:3]).as_matrix(), p[3:6], p[6]  # R head<-cam, t in head, focal (px)
+        key = p[:3].tobytes()  # the rotation matrix, cached (scipy's from_rotvec was half of air_roi's time on the Pi)
+        if getattr(self, "_rc_key", None) != key:
+            self._rc_key, self._rc = key, Rotation.from_rotvec(p[:3]).as_matrix()
+        return self._rc, p[3:6], p[6]  # R head<-cam, t in head, focal (px)
 
     def _intr(self, f):
         """fx, fy, cx, cy, distortion."""
@@ -334,15 +340,18 @@ def air_roi(cam, head_pos, head_R, blade_c, blade_R, radius, height, margin_px=2
     # outside the search region in half the frames)
     ang = np.linspace(0, 2 * np.pi, 16, endpoint=False)
     disc = radius * (np.cos(ang)[:, None] * blade_R[:, 0] + np.sin(ang)[:, None] * blade_R[:, 1])
-    px = []
-    for hh in np.linspace(0.0, height, 6):
-        for p in blade_c[None, :] + blade_R[:, 2] * hh + disc:
-            uv, depth = cam.project(p, head_pos, head_R)
-            if depth > 0.05 and np.all(np.isfinite(uv)):
-                px.append(uv)
-    if not px:
+    P = (blade_c[None, None, :] + np.linspace(0.0, height, 6)[:, None, None] * blade_R[:, 2] + disc[None]).reshape(-1, 3)
+    Rc, t, f = cam._cam()
+    Pc = (P - head_pos) @ head_R @ Rc - t @ Rc  # camera frame, all points at once (cam.project, vectorised)
+    fx, fy, cx, cy, k = cam._intr(f)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x, y = Pc[:, 0] / Pc[:, 2], Pc[:, 1] / Pc[:, 2]
+        if k is not None:
+            x, y = distort(x, y, k)
+        px = np.c_[fx * x + cx, fy * y + cy]
+    px = px[(Pc[:, 2] > 0.05) & np.all(np.isfinite(px), 1)]
+    if not len(px):
         return None
-    px = np.array(px)
     x0, y0 = np.floor((px.min(0) - margin_px) / step).astype(int) * step
     x1, y1 = np.ceil((px.max(0) + margin_px) / step).astype(int) * step
     x0, y0, x1, y1 = max(0, x0), max(0, y0), min(cam.w, x1), min(cam.h, y1)
@@ -401,6 +410,15 @@ def ball_on_blade_cov(cam, px, head_pos, head_R, blade_c, blade_R, sigma_px=2.0)
     return np.asarray(uw), sigma_px ** 2 * J @ J.T
 
 
+def _fill_holes(m):
+    """ndimage.binary_fill_holes in one labelling pass (it erodes iteratively): the background not connected to the border."""
+    lab, n = ndimage.label(~m)
+    if n == 0:
+        return m
+    border = np.unique(np.r_[lab[0], lab[-1], lab[:, 0], lab[:, -1]])
+    return ~np.isin(lab, border[border > 0])
+
+
 def _circle_fit(x, y):
     """Algebraic (Kasa) least-squares circle through points -> (cx, cy, r)."""
     A = np.c_[x, y, np.ones_like(x)]
@@ -431,7 +449,12 @@ def refine_ball(rgb, det, ball=BALL_WHITE, inside_px=1.0, outside_px=2.0, iters=
     xb, yb = min(img.shape[1], int(x0) + R + 1), min(img.shape[0], int(y0) + R + 1)
     if xb - xa < 8 or yb - ya < 8:
         return None
-    h, sat, val = _hsv(img[ya:yb, xa:xb], 1)
+    if ball["color"] == "white":  # saturation and brightness only (the hue was a third of the fit's time)
+        c_ = img[ya:yb, xa:xb, :3]  # max / min on the 8-bit pixels (3x cheaper than on floats), then scaled
+        mx_, mn_ = c_.max(-1).astype(np.float32), c_.min(-1).astype(np.float32)
+        val = mx_ / 255.0; sat = (mx_ - mn_) / np.maximum(mx_, 1e-3)
+    else:
+        h, sat, val = _hsv(img[ya:yb, xa:xb], 1)
     ball = dict(ball, min_val=ball["min_val"] * shade)  # the ball's shaded side counts too (sim: pixel centre 3-11 -> 0.5-2 px)
     if ball["color"] == "white":
         col = (sat <= ball["max_sat"]) & (val >= ball["min_val"])
@@ -447,7 +470,7 @@ def refine_ball(rgb, det, ball=BALL_WHITE, inside_px=1.0, outside_px=2.0, iters=
     counts = np.bincount(lab[near & col], minlength=n + 1); counts[0] = 0
     if counts.max() == 0:
         return None
-    blob = ndimage.binary_fill_holes(lab == int(np.argmax(counts)))
+    blob = _fill_holes(lab == int(np.argmax(counts)))
     edge = blob & ~ndimage.binary_erosion(blob)
     # points on the crop's border are where the image (or the crop) cuts the ball, not its silhouette
     edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = False

@@ -104,6 +104,10 @@ def main():
     p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
                         "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
+    p.add_argument("--arm-rest", action=argparse.BooleanOptionalAction, default=False,
+                   help="--bounce: start a catch only after the ball rested within 5 cm of the centre (radius scale measured), "
+                        "then on a falling ball (B4-B7 on Albert: a resting ball read 1-2.5 cm high, so it rarely armed; off by "
+                        "default, B8: any drop)")
     p.add_argument("--controller", default="policy", choices=("policy", "mpc"),
                    help="policy: the PPO checkpoint (--ckpt); mpc: the model-predictive controller (albert/mpc.py), run on Albert since 2026-11-23")
     p.add_argument("--mpc", default="", help="--controller mpc: parameters, 'key=value,...' or a JSON file (albert/mpc.py MPCParams)")
@@ -538,6 +542,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                                 d0 = res["det"]; sc_ = float(np.median(r_scale)) if len(r_scale) >= 5 else 1.0
                                 dd_ = (tr["px"][0], tr["px"][1], d0[2] / sc_) if tdm == "centre" else (d0[0], d0[1], tr["r_px"])
                                 res["z3"], res["R3"] = ball_3d(cam, dd_, *kin_cam.head_pose(), *a.det_noise, off_axis=tdm == "centre")
+                        air_miss = float(_os.environ.get("SIM_AIR_MISS", "0"))  # as on Albert (B2-B8): the ball above 2 cm often unseen
+                        if tr is not None and air_miss > 0 and tr["rel"][2] - BALL_R - BLADE_HT > 0.02 and np.random.uniform() < air_miss:
+                            res.update(det=None, z3=None, R3=None, uw=None, R=None)
                         drel = b_R.T @ (res["z3"] - b_c) if res.get("z3") is not None else np.full(3, np.nan)
                         dd = res.get("det")
                         res["truth_row"] = ([*tr["rel"], *tr["px"], tr["r_px"], tr["dist"]] if tr else [np.nan] * 7) + [*drel] + (
@@ -573,6 +580,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             guard_ctx.__enter__()
         mode, seen, n_catch, t_start_bal = "wait", 0, 0, 0.0
         last_ft_wait, n_track, rest_wait, rest_run = None, 0, 0, 0  # bounce mode: tracking the dropped ball while waiting
+        armed = not a.arm_rest  # bounce mode: a catch starts only after the ball rested near the centre (radius scale measured)
         recent = []  # consecutive on-blade detections while waiting (t, uw): balancing starts from a straight, slow track
         t_rearm = 0.0  # after a loss, no new start before this time (the hand is putting the ball back)
         last_logged = None
@@ -643,10 +651,19 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                             n_track = 0
                         moving = hb is not None and (abs(hb[1]) > 0.3 or hb[0] > 0.01)
                         rest_wait = rest_wait + 1 if (hb is not None and not moving) else 0
-                        if rest_wait == 50 and t >= t_rearm:
-                            print("  ball at rest on the paddle: drop it onto the centre from ~5 cm", flush=True)
-                        if (xb is not None and n_track >= 3 and moving and np.hypot(*xb[:2]) < BLADE_R - BALL_R and hb[0] < 0.3
-                                and t >= t_rearm):
+                        if (not armed and rest_wait >= 25 and t >= t_rearm and xb is not None and np.hypot(*xb[:2]) < 0.05
+                                and len(r_scale) >= 5):
+                            armed = True
+                            print(f"  ARMED: ball centred and still (size scale {np.median(r_scale):.3f}): lift it, drop it onto the "
+                                  "centre from ~5 cm", flush=True)
+                        elif not armed and rest_wait == 50 and t >= t_rearm:
+                            print("  ball at rest but not armed: put it within 5 cm of the centre, hands away", flush=True)
+                        # armed by a rest (default): start only on a falling ball (released, > 0.4 m/s down), not while it is
+                        # lifted or held above the paddle
+                        dropping = hb is not None and (hb[1] < -0.4 and hb[0] > 0.003 if a.arm_rest else moving)
+                        if (armed and xb is not None and n_track >= 3 and dropping and np.hypot(*xb[:2]) < BLADE_R - BALL_R
+                                and hb[0] < 0.3 and t >= t_rearm):
+                            armed = not a.arm_rest
                             mode, n_catch, t_start_bal, last_seen, rest_run = "balance", n_catch + 1, t, t, 0
                             act_prev = np.zeros(5)
                             obs_b.target = float(np.random.uniform(*a.bounce))
