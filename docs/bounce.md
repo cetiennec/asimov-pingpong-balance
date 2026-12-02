@@ -371,3 +371,24 @@ capture-to-use, half the in-air detections lost (B8); nominal = 22 fps, 105 ms, 
 worse), while the frame rate or the in-air misses alone cost much less. From robot, only cutting the latency helps a lot
 (bouncing 11.5 → 34.9 s of 60). Next: measure where the 165 ms goes on the Pi (exposure and transfer, queue, detector ~52 →
 ~30 ms after the speed-up, loop), cut it, and check that the predictor extrapolates by the real frame age.
+
+### Where the 165 ms goes (from B4-B7 logs and the code)
+
+Capture to use (frames log, `t - t_capture`): B4 166 ms median (p10-p90 146-224), B6 158, B7 193, balance-mode B2_mpc 140.
+
+| Stage | ms | Source |
+|---|---|---|
+| Camera to Python: exposure, encode, LiveKit SFU, jitter buffer, decode, I420 → RGB | ~115 (assumed fixed) | `camera_latency.json` (measure_latency, 20 fps) |
+| Wait for the detector, then detect | ~35-55 (bounce), ~1 (balance) | detector log line |
+| Wait for the next 50 Hz control step | 0-20 | loop |
+
+- Even on the Pi, `connect("hybrid")` takes the camera over **LiveKit** (WebRTC: encode, SFU, jitter buffer, decode, RGB
+  conversion in the SDK's `_to_frame`). That fixed ~115 ms is most of the delay; a local raw-frame path from Asimov Edge
+  (shared memory, or UDP on 127.0.0.1) would remove most of it. That is a question for Menlo / Asimov Edge.
+- The detector cost and the control step come on top (~50 ms in bounce mode); the detector speed-up should save ~15-20 ms.
+- `t_capture` uses one fixed latency, but the delay varies by ~80 ms (p10-p90). The SDK's `Frame.timestamp_ns` (the edge
+  capture stamp from LiveKit's frame event) is currently ignored: if it is a real capture time on the Pi's clock, using it
+  per frame would remove that jitter from the predictor.
+- `run_policy` now writes `<log>_timing.csv` on Albert (sequence, edge stamp, received, the frame's age when the detector
+  picks it up and when it is done, wall clock) and prints a `camera timing:` line: B9 will show each part, and whether
+  the edge stamp can be used.

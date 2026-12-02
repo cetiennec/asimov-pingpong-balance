@@ -239,6 +239,11 @@ def main():
                                       + (["cap_true_x", "cap_true_y", "cap_true_z", "cap_true_px_x", "cap_true_px_y", "cap_true_r_px",
                                           "cap_true_dist", "cap_det_x", "cap_det_y", "cap_det_z", "cap_px_x", "cap_px_y", "cap_r_px_raw"]
                                          if a.sim and a.bounce else [])] + frame_rows)
+        det_timing = getattr(save_logs, "det_timing", None)
+        if det_timing:  # sequence (gaps: frames the detector skipped), edge capture stamp (ns), received (decoded+converted, SDK
+            # clock), the frame's age when the detector picked it up and when done (s), wall clock at the end (ns, vs the edge stamp)
+            with open(a.log.replace(".csv", "_timing.csv"), "w", newline="") as fh:
+                csv.writer(fh).writerows([["seq", "edge_ns", "received", "age_picked", "age_detected", "wall_ns"]] + det_timing)
         with open(a.log, "w", newline="") as fh:
             csv.writer(fh).writerows([hdr] + rows)
         print("log:", a.log, flush=True)
@@ -326,6 +331,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         rec = FrameRecorder(a.camera_video) if a.camera_video else None
         det_out = {"uw": None, "R": None, "t_cap": None, "frame": None, "seen": False}
         det_times = []
+        det_timing = save_logs.det_timing = []  # robot: per detected frame, where the camera latency goes (<log>_timing.csv)
         det_stop = threading.Event()
 
         def detector():
@@ -348,6 +354,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 if f is None or f.received_at == last:
                     time.sleep(0.003); continue
                 last = f.received_at
+                age_pick = getattr(f, "age_s", np.nan)  # decoded and converted -> picked up by the detector
                 t_cap = f.received_at - a.cam_latency
                 with det_lock:
                     i = max(0, bisect.bisect_right(hist_t, t_cap) - 1)
@@ -366,6 +373,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 uw = res["uw"]
                 with det_lock:
                     det_out.update(res, t_cap=t_cap, frame=f, seen=uw is not None or res["z3"] is not None)
+                det_timing.append((getattr(f, "sequence", 0), getattr(f, "timestamp_ns", 0), f.received_at, age_pick, getattr(f, "age_s", np.nan), time.time_ns()))
                 if rec:
                     rec.add(img, f.received_at, t_cap)
                 if a.debug_video and len(dbg) < 22 * 300:  # keep what the detector saw (frame | masks), up to 5 min
@@ -780,6 +788,14 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         bal = sum(1 for r in rows if r[1]) * PERIOD
         if det_times:
             print(f"detector: {1000 * np.median(det_times):.1f} ms per frame (median), {1000 * np.percentile(det_times, 95):.1f} ms p95")
+        if len(det_timing) > 10:
+            T = np.array(det_timing, dtype=float); gap = np.diff(T[:, 0]); dt_cam = np.diff(T[:, 2]) / np.maximum(gap, 1)
+            stamp = (T[:, 5] - T[:, 1]) / 1e6 if T[:, 1].any() else None  # wall clock at detection - edge stamp: offset + delay
+            print(f"camera timing: {1 / np.median(dt_cam):.0f} fps delivered, detector took {len(T)} frames "
+                  f"({np.mean(gap > 1) * 100:.0f}% after skipping some), waited {1000 * np.median(T[:, 3]):.1f} ms after decode, "
+                  f"detected {1000 * np.median(T[:, 4] - T[:, 3]):.1f} ms later"
+                  + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
+                     "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total")
         if a.bounce and rows:
             if a.refine:
