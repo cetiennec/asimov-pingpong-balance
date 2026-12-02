@@ -1,0 +1,6 @@
+{
+ "offset_s": 0.025,
+ "estimated": "2026-12-02, no motion: kernel stamp = first USB packet (uvcvideo hwtimestamps=0); auto exposure (aperture priority, 50 Hz) half ~5-15 ms + half readout ~12-15 ms + in-camera JPEG ~2-5 ms; measure with albert.measure_latency --direct-camera",
+ "stamp_to_decoded_ms": 35.8,
+ "fps": 31.2
+}

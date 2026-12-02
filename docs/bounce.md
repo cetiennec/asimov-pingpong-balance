@@ -398,3 +398,25 @@ Capture to use (frames log, `t - t_capture`): B4 166 ms median (p10-p90 146-224)
 - `run_policy` now writes `<log>_timing.csv` on Albert (sequence, edge stamp, received, the frame's age when the detector
   picks it up and when it is done, wall clock) and prints a `camera timing:` line: B9 will show each part, and whether
   the edge stamp can be used.
+
+## 2026-12-02: Albert's camera read directly
+
+Albert's head camera is a USB UVC camera (292A-AR0230, `/dev/video0`, MJPEG 1280x720 at 30 fps). Asimov Edge decodes it in
+Python, converts it to RGBA, LiveKit re-encodes it in software (the Pi 5 has no video encoder), and the SDK decodes it again:
+21 fps, ~115 ms, and the SDK's `Frame.timestamp_ns` is stamped on reception (it comes ~4 ms after our own reading time,
++-2 ms), so no capture time. Read directly (`albert/direct_camera.py`, linuxpy + simplejpeg like Edge; Edge started with
+`--no-camera` through asimovctl):
+
+| | Edge + LiveKit | Direct |
+|---|---|---|
+| Frame rate | 21 fps | 31 fps |
+| Kernel stamp (first USB packet) -> frame in Python | - | 28 ms (+-2) |
+| -> decoded | - | 36 ms (+-3); decode 6 ms |
+| Capture -> decoded | ~115 ms (measured, motion) | ~55-70 ms (estimated: stamp offset 20-35 ms) |
+| Capture time per frame | none | kernel stamp - offset |
+
+The offset (stamp - what the frame shows) is estimated at 25 ms without motion (`camera_latency_direct.json`); measure it
+with `albert.measure_latency --direct-camera`, or fit it from a run's predictor residuals. A fixed short exposure
+(`auto_exposure` manual, e.g. 5-10 ms) would make it constant and also cut the motion blur on the ball in the air.
+`run_policy --direct-camera` and `measure_latency --direct-camera` connect over UDP only (Edge publishes no camera then).
+While Edge's camera is off there is no live view; run recordings still work.
