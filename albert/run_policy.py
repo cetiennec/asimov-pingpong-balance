@@ -114,6 +114,10 @@ def main():
     p.add_argument("--sim", action="store_true", help="run on the simulated Albert")
     p.add_argument("--supported", action="store_true", help="confirms Albert hangs from its gantry")
     p.add_argument("--duration", type=float, default=120.0, help="whole session, s (several catches)")
+    p.add_argument("--direct-camera", action="store_true", help="read the camera from /dev/video0 (albert.direct_camera), not "
+                   "through Edge and LiveKit: needs Edge started with --no-camera; capture times from the kernel's per-frame stamp")
+    p.add_argument("--direct-cam-offset", type=float, default=0.03, help="--direct-camera: kernel stamp - mid-exposure, s (guess: "
+                   "about one frame; measure it)")
     p.add_argument("--cam-latency", type=float, default=CAMERA_LATENCY_S, help="camera capture -> reception, s (measure it)")
     p.add_argument("--edge-gains", action="store_true", help="let Asimov Edge use its own gain table instead of the training gains")
     p.add_argument("--log", default="logs/run.csv", help="run log; also <log>_frames.csv, <log>.jsonl (robot recording), <log>_detect.mp4")
@@ -346,16 +350,22 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         print(f"  detector error ({exc!r}); continuing", flush=True)
                     time.sleep(0.01)
 
+        cam_src = robot.camera
+        if a.direct_camera and not a.sim:
+            from albert.direct_camera import DirectCamera
+            cam_src = DirectCamera()
+            print(f"camera: /dev/video0 directly ({cam_src.fps:g} fps), capture time = kernel stamp - {1000 * a.direct_cam_offset:.0f} ms", flush=True)
+
         def _detector():
             """Each new camera frame -> ball (u, w) on the blade, paired with the arm pose at its capture time."""
             last = None
             while not det_stop.is_set():
-                f = robot.camera.latest()
+                f = cam_src.latest()
                 if f is None or f.received_at == last:
                     time.sleep(0.003); continue
                 last = f.received_at
                 age_pick = getattr(f, "age_s", np.nan)  # decoded and converted -> picked up by the detector
-                t_cap = f.received_at - a.cam_latency
+                t_cap = f.captured_at - a.direct_cam_offset if hasattr(f, "captured_at") else f.received_at - a.cam_latency
                 with det_lock:
                     i = max(0, bisect.bisect_right(hist_t, t_cap) - 1)
                     st = hist_s[i] if hist_s else None
