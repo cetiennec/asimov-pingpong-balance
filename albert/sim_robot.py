@@ -29,6 +29,9 @@ CAM_W, CAM_H, CAM_FOVY = 640, 360, 70.0
 CAM_FPS, CAM_LATENCY_S = 22.0, 0.105  # as measured on Albert (measure_latency.py)
 # B8 (2026-12-01, bounce mode on the Pi): the detector's 35-55 ms per frame cut the frame rate to ~17 fps; SIM_CAM_FPS sets it
 CAM_FPS = float(__import__("os").environ.get("SIM_CAM_FPS", CAM_FPS))
+# SIM_CAM_JITTER (s): each frame's delay varies around the latency (normal, this sd, clipped at 2 sd, frames kept in order),
+# while run_policy still assumes one fixed latency: the predictor gets capture times off by that much
+CAM_JITTER = float(__import__("os").environ.get("SIM_CAM_JITTER", 0.0))
 TRUE_CAM_POS = np.array([0.099, 0.004, 0.048])  # in neck_pitch_link, on the face
 TRUE_CAM_PITCH_DOWN = np.deg2rad(15.0)         # extra downward tilt of the camera in the head
 
@@ -70,6 +73,7 @@ class SimAlbert:
         self.q_fw = np.array([_STAND_FW.get(n, 0.0) for n in FW_JOINTS])
         self.target_fw = self.q_fw.copy()
         self.cam_latency = cam_latency_s
+        self._jit_rng = np.random.default_rng(seed + 991)
         self._cmd_queue = []  # Albert's arm follows commands ~50-65 ms later than the sim's PD: delay them here as well
         self.cmd_delay_steps = cmd_delay_steps
         self.rm = build("render"); self.rd = mujoco.MjData(self.rm)
@@ -200,17 +204,19 @@ class SimAlbert:
     def _camera_tick(self):
         if self.t + 1e-9 >= self._next_frame_t:
             img = self._render_head()
-            self._frames.append((self.t, img, self._frame_truth()))
+            d = self.t + self.cam_latency + (np.clip(self.__dict__.setdefault("_jit_rng", np.random.default_rng(991)).normal(0, CAM_JITTER), -2 * CAM_JITTER, 2 * CAM_JITTER) if CAM_JITTER else 0.0)
+            d = max(d, self._frames[-1][3] if self._frames else d)  # delivered in order
+            self._frames.append((self.t, img, self._frame_truth(), d))
             self._next_frame_t += 1.0 / CAM_FPS
-        while len(self._frames) > 1 and self._frames[1][0] <= self.t - self.cam_latency:
+        while len(self._frames) > 1 and self._frames[1][3] <= self.t + 1e-9:
             self._frames.pop(0)
 
     def _latest(self):
-        ready = [f for f in self._frames if f[0] <= self.t - self.cam_latency + 1e-9]
+        ready = [f for f in self._frames if f[3] <= self.t + 1e-9]
         if not ready:
             return None
-        t, img, truth = ready[-1]
-        return _Frame(img, t, t + self.cam_latency, truth)
+        t, img, truth, d = ready[-1]
+        return _Frame(img, t, d, truth)
 
     def _frame_truth(self):
         """The ball when the frame is rendered: relative to the blade (its frame, m), its true pixel centre and apparent radius

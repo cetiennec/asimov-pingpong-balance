@@ -174,7 +174,7 @@ class BalanceEnv:
                  home_penalty: float = 0.05, smooth_penalty: float = 0.01, air_penalty: float = 0.0, camera_obs: bool = False,
                  cam_fps: tuple = CAM_FPS, cam_latency: tuple = CAM_LATENCY, home: str = "default", home_q=None, stand_gravity=None,
                  ball_start=(0.02, 0.03), estimator: str = "fd", act_latency=None,
-                 seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0,
+                 seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0, cam_lat_jitter: float = 0.0,
                  tilt_bias: float = 0.0, stand_gravity2=None, bounce=None, p_rest: float = 0.3, privileged: bool = False,
                  cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False,
                  model: mujoco.MjModel | None = None):
@@ -220,6 +220,9 @@ class BalanceEnv:
         self.cam_outliers, self.cam_drops, self.tilt_bias = cam_outliers, cam_drops, tilt_bias
         # bounce stage: up to this share of detections lost while the ball is > 2 cm above the blade (Albert B2-B8: about half)
         self.cam_air_miss = cam_air_miss
+        # sd (s) of each frame's delay around the episode's latency (drawn up to this per episode); the estimator still assumes the
+        # episode's fixed latency, so its capture times are off by that much (Albert: one fixed latency for LiveKit's varying delay)
+        self.cam_lat_jitter = cam_lat_jitter
         # frame-to-frame jitter of the detection (m): 1.2-1.5 mm on Albert (MAD), 0.5 mm in the first runs
         self._jitter = 0.0015 if (cam_outliers or cam_drops) else 0.0005
         # a standing body that leans (e.g. Albert on its gantry): orientation whose IMU reads stand_gravity (body frame)
@@ -465,6 +468,7 @@ class BalanceEnv:
         self._p_out = r.uniform(0, self.cam_outliers) if self.domain_rand else 0.0
         self._p_drop = r.uniform(0, self.cam_drops) if self.domain_rand else 0.0
         self._p_air = r.uniform(0, self.cam_air_miss) if self.domain_rand else 0.0
+        self._lat_jit = r.uniform(0, self.cam_lat_jitter) if self.domain_rand else 0.0
         self._gap_until = -1.0
         self._g_bias = r.normal(0, self.tilt_bias, 2) if self.domain_rand else np.zeros(2)
         if self.camera_obs:
@@ -575,6 +579,14 @@ class BalanceEnv:
         self._extra[:2] = [(rel[2] - BALL_R - BLADE_HT) / 0.1, vrel[2] / 2.0]
         return np.array([rel[0] / BLADE_R, rel[1] / BLADE_R, vrel[0] / 0.5, vrel[1] / 0.5])
 
+    def _jit(self):
+        """A frame's delay error (s): stamped capture time - true one, kept so frames stay in order."""
+        if not self._lat_jit:
+            return 0.0
+        e = float(np.clip(self.rng.normal(0, self._lat_jit), -2 * self._lat_jit, 2 * self._lat_jit))
+        last = self._cam_pending[-1][0] if self._cam_pending else -1e9
+        return max(e, last - self._cam_next)
+
     def _ball_meas(self):
         """Ball position in the blade plane as the head-camera estimator would give it (m): bias + slow drift + jitter."""
         rel, _ = self.ball_in_blade()
@@ -645,7 +657,7 @@ class BalanceEnv:
                         continue
                     if self._p_out and r.uniform() < self._p_out:  # a misdetection: 1-3 cm off
                         dv = r.normal(size=3); det = (det[0] + dv / np.linalg.norm(dv) * r.uniform(0.01, 0.03), det[1])
-                    self._cam_pending.append((self._cam_next, det))
+                    self._cam_pending.append((self._cam_next + self._jit(), det))
                     self._cam_next += self._cam_period
                     continue
                 pm = self._ball_meas()
@@ -655,7 +667,7 @@ class BalanceEnv:
                 if self._p_out and r.uniform() < self._p_out:  # a misdetection: 1-3 cm off
                     ang = r.uniform(0, 2 * np.pi); pm = pm + np.r_[np.cos(ang), np.sin(ang)] * r.uniform(0.01, 0.03) / BLADE_R
                 if not lost:
-                    self._cam_pending.append((self._cam_next, pm))
+                    self._cam_pending.append((self._cam_next + self._jit(), pm))
                 self._cam_next += self._cam_period
             while self._cam_pending and self._cam_pending[0][0] <= now - self._cam_lat:
                 tc, pm = self._cam_pending.pop(0)

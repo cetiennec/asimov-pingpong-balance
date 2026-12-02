@@ -386,9 +386,15 @@ Capture to use (frames log, `t - t_capture`): B4 166 ms median (p10-p90 146-224)
   conversion in the SDK's `_to_frame`). That fixed ~115 ms is most of the delay; a local raw-frame path from Asimov Edge
   (shared memory, or UDP on 127.0.0.1) would remove most of it. That is a question for Menlo / Asimov Edge.
 - The detector cost and the control step come on top (~50 ms in bounce mode); the detector speed-up should save ~15-20 ms.
-- `t_capture` uses one fixed latency, but the delay varies by ~80 ms (p10-p90). The SDK's `Frame.timestamp_ns` (the edge
-  capture stamp from LiveKit's frame event) is currently ignored: if it is a real capture time on the Pi's clock, using it
-  per frame would remove that jitter from the predictor.
+- The ~80 ms p10-p90 spread of `t - t_capture` is all after reception (detector wait, detection, control step): the
+  predictor already handles it exactly, since `BallKF3D.measure(t_cap, ...)` goes back to its state at each frame's own
+  capture time and replays forward. What it does not know is how much the ~115 ms camera-to-Python part varies frame to
+  frame (`t_capture` = received - one fixed latency). The SDK's `Frame.timestamp_ns` (the edge capture stamp from LiveKit's
+  frame event) is ignored today: if it is a real capture time on the Pi's clock, using it per frame removes that error.
+- Sim and training can now model that unknown variation: `SIM_CAM_JITTER=<sd s>` (run_policy --sim) and
+  `train --cam-lat-jitter <max sd s>` give each frame its own delay while the estimator keeps assuming the fixed one.
+  First single 20 s runs (nominal camera, seed 1): 0 ms 0.7 s per catch, est 17.7 mm; 10 ms 2.2 s, 21.4 mm; 30 ms
+  0.7 s, 26.1 mm. Too short and noisy to conclude: needs the 6-seed sweep.
 - `run_policy` now writes `<log>_timing.csv` on Albert (sequence, edge stamp, received, the frame's age when the detector
   picks it up and when it is done, wall clock) and prints a `camera timing:` line: B9 will show each part, and whether
   the edge stamp can be used.
