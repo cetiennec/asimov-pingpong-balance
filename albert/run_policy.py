@@ -116,8 +116,8 @@ def main():
     p.add_argument("--duration", type=float, default=120.0, help="whole session, s (several catches)")
     p.add_argument("--direct-camera", action="store_true", help="read the camera from /dev/video0 (albert.direct_camera), not "
                    "through Edge and LiveKit: needs Edge started with --no-camera; capture times from the kernel's per-frame stamp")
-    p.add_argument("--direct-cam-offset", type=float, default=0.03, help="--direct-camera: kernel stamp - mid-exposure, s (guess: "
-                   "about one frame; measure it)")
+    p.add_argument("--direct-cam-offset", type=float, default=(json.loads((__import__("pathlib").Path(__file__).resolve().parent / "camera_latency_direct.json").read_text())["offset_s"] if (__import__("pathlib").Path(__file__).resolve().parent / "camera_latency_direct.json").exists() else 0.03),
+                   help="--direct-camera: kernel stamp - what the frame shows, s (albert.measure_latency --direct-camera)")
     p.add_argument("--cam-latency", type=float, default=CAMERA_LATENCY_S, help="camera capture -> reception, s (measure it)")
     p.add_argument("--edge-gains", action="store_true", help="let Asimov Edge use its own gain table instead of the training gains")
     p.add_argument("--log", default="logs/run.csv", help="run log; also <log>_frames.csv, <log>.jsonl (robot recording), <log>_detect.mp4")
@@ -192,7 +192,7 @@ def main():
             sys.exit("Hang Albert from its gantry (for --stance: rope attached, slack once in the stance), then run again with "
                      "--supported. Joint control turns its balancing off.")
         from menlo.asimov import Robot
-        robot = Robot().connect("hybrid")
+        robot = Robot().connect("udp" if a.direct_camera else "hybrid")  # --direct-camera: Edge publishes no camera
     calib = load_calibration(sim=a.sim)
     if a.sim and a.freestand:  # the camera this sim renders, exactly (the sim calibration was fitted with the head elsewhere)
         calib = robot.exact_calibration(calib)
