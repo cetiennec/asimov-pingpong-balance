@@ -350,3 +350,24 @@ the predictor told 8 px, leans up to 16 deg, apex 2.5-5 cm. Whole sim pipeline, 
 estimate is 4x worse (16 vs 4 mm) and both policies keep the ball ~1-1.5 s per drop, like Albert in B8 (0.8 s, 5.4
 bounces): the sim now reproduces the robot, and the limit is the perception, not the policy. Next: rank fps vs latency vs
 in-air misses in sim (which one costs most), then fix that one on the Pi (detector speed, in-air detection).
+
+## 2026-12-02: which part of Albert's camera costs most
+
+v2 in the whole sim pipeline, 60 s x 6 seeds, target 3 cm (HF job `jobs/bounce-camsweep-7aa33ea/`). Robot = 17 fps, 165 ms
+capture-to-use, half the in-air detections lost (B8); nominal = 22 fps, 105 ms, none lost.
+
+| Setup | Kept per drop (mean, median) | Bouncing of 60 s | Bounces per drop | Est error |
+|---|---|---|---|---|
+| nominal | 25.8 s, 24.2 s | 52.8 s | 132 | 4.2 mm |
+| nominal, 17 fps | 9.7 s, 3.5 s | 45.9 s | 30 | 4.9 mm |
+| nominal, 165 ms | **1.5 s, 0.8 s** | 19.3 s | 3.5 | 12.8 mm |
+| nominal, 50% in-air lost | 10.3 s, 3.6 s | 47.5 s | 19 | 5.6 mm |
+| robot | 2.1 s, 1.2 s | 11.5 s | 1.9 | 14.2 mm |
+| robot, 22 fps | 2.1 s, 1.0 s | 16.7 s | 5.9 | 12.8 mm |
+| robot, 105 ms | **4.7 s, 1.3 s** | 34.9 s | 8.7 | 6.9 mm |
+| robot, none lost | 2.4 s, 1.2 s | 20.5 s | 3.5 | 12.9 mm |
+
+**Latency is the cost.** The extra 60 ms alone brings the nominal camera down to Albert's level (1.5 s per drop, estimate 3x
+worse), while the frame rate or the in-air misses alone cost much less. From robot, only cutting the latency helps a lot
+(bouncing 11.5 → 34.9 s of 60). Next: measure where the 165 ms goes on the Pi (exposure and transfer, queue, detector ~52 →
+~30 ms after the speed-up, loop), cut it, and check that the predictor extrapolates by the real frame age.
