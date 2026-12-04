@@ -445,3 +445,22 @@ built or measured there (`cargo` on the Pi, then `tools/profile_detector.py comp
 
 Unknown jitter costs a little with a good camera (30 ms: -18 % bouncing) and nothing visible under the robot's delay (noise
 of 6 seeds). The direct camera's kernel stamps leave only the exposure's variation unknown (a few ms).
+
+## 2026-12-04: `albert_bounce_v4`, trained for the direct camera (HF Jobs, `jobs/bounce-v4-ec9e82c`)
+
+v3's recipe, started from v2, camera randomised to what `--direct-camera` should give: 25-31 fps, 60-100 ms latency, 10 ms
+jitter (500 it, 8.7M steps, 66.5 min on cpu-xl, best training score 0.425). Eval at the direct camera's expected numbers
+(31 fps, 78 ms, 5 ms unknown jitter), 6 seeds x 60 s, 3 cm:
+
+| policy | in-air frames lost | kept per drop | bouncing of 60 s | bounces/drop | est mm |
+|---|---|---|---|---|---|
+| v2 | 0 | 3.7 s | 41.5 s (31.8-50.9) | 8.2 | 6.8 |
+| v2 | half | 7.0 s | 46.6 s (40.5-50.8) | 7.0 | 5.7 |
+| v3 | 0 | 2.1 s | 33.4 s (27.9-41.8) | 6.5 | 8.9 |
+| v3 | half | 3.2 s | 35.2 s (27.3-40.5) | 10.0 | 8.8 |
+| v4 | 0 | 3.2 s | 40.1 s (33.3-48.8) | 13.3 | 6.9 |
+| v4 | half | 2.1 s | 31.0 s (24.0-40.6) | 8.9 | 9.0 |
+
+v4 is not better than v2 (within the spread of 6 seeds with no frames lost, worse with half lost), and v3 is worse than both:
+training on the faster camera did not help. On the robot with `--direct-camera --rust-detector`, keep `albert_bounce_v2`.
+v4's checkpoints stay in the training repo (`jobs/bounce-v4-ec9e82c/albert_bounce_v4.tgz`), not in outputs/.
