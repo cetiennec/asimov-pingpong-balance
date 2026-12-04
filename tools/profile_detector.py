@@ -93,6 +93,39 @@ def bench(a):
         print("(no simplejpeg: decode not timed)")
 
 
+def compare(a):
+    """The Python and the Rust (albert/ball_detect_rs.py) detect_roi on the same recorded calls: same results? how fast?"""
+    import albert.ball_camera as bc
+    import albert.ball_detect_rs as rs
+    d = np.load(a.calls)
+    frames, calls = d["frames"], pickle.loads(d["calls"].tobytes())
+    calls = [c for c in calls if c[1] == "detect_roi"]
+    py_detect = bc._detect
+
+    def run(core):
+        bc._detect = core
+        out, per_frame = [], np.zeros(len(frames))
+        for fi, _, args, kw in calls:
+            t = time.perf_counter()
+            out.append(bc.detect_roi(frames[fi], *args, **kw))
+            per_frame[fi] += time.perf_counter() - t
+        return out, per_frame
+
+    res = {}
+    for name, core in (("python", py_detect), ("rust", rs._detect)):
+        run(core)  # warm up
+        res[name] = min((run(core) for _ in range(a.repeat)), key=lambda r: r[1].sum())
+    bc._detect = py_detect
+    same = sum((p is None and r is None) or (p is not None and r is not None and np.allclose(p, r, atol=1e-6))
+               for p, r in zip(res["python"][0], res["rust"][0]))
+    found = sum(p is not None for p in res["python"][0])
+    print(f"{len(calls)} detect_roi calls on {len(frames)} frames ({found} with a ball): {same}/{len(calls)} identical results")
+    for name in ("python", "rust"):
+        pf = res[name][1]
+        print(f"  {name:6s} per frame: median {1e3 * np.median(pf):.2f} ms, mean {1e3 * pf.mean():.2f} ms, p90 {1e3 * np.percentile(pf, 90):.2f} ms")
+    print(f"  speed-up (mean): {res['python'][1].sum() / res['rust'][1].sum():.1f}x")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -104,5 +137,8 @@ if __name__ == "__main__":
     b = sub.add_parser("bench")
     b.add_argument("--calls", default="logs/detector_calls.npz")
     b.add_argument("--top", type=int, default=18)
+    c = sub.add_parser("compare")
+    c.add_argument("--calls", default="logs/detector_calls.npz")
+    c.add_argument("--repeat", type=int, default=5)
     a = p.parse_args()
-    record(a) if a.cmd == "record" else bench(a)
+    {"record": record, "bench": bench, "compare": compare}[a.cmd](a)
