@@ -87,6 +87,9 @@ def main():
     p.add_argument("--no-refine", dest="refine", action="store_false",
                    help="bounce mode: keep the 1/4-resolution blob's centre and radius (default: refined on the ball's silhouette "
                         "at full resolution, ball_camera.refine_ball; sim: 3D detection error 25-45 -> 2-5 mm)")
+    p.add_argument("--rust-detector", action="store_true",
+                   help="the ball detector's core and refine_ball in Rust (albert/ball_detect_rs.py; build rust/ball_detect first): "
+                        "same detections, ~6x faster on the Mac")
     p.add_argument("--no-hint-history", dest="hint_history", action="store_false",
                    help="bounce mode: the in-air search's hint from the predictor's ball now taken back in free flight (the old way) "
                         "instead of the predictor's history at the frame's capture time")
@@ -161,6 +164,10 @@ def main():
     p.add_argument("--hand", action="store_true", help="--sim only: put the ball back 2 s after each loss, off-centre and rolling")
     p.add_argument("--hand-speed", type=float, default=0.10, help="--hand: up to this speed (m/s)")
     a = p.parse_args()
+    if a.rust_detector:
+        import albert.ball_detect_rs as _rs
+        _rs.install()
+        globals()["refine_ball"] = _rs.refine_ball  # imported by name above (and this module may be __main__)
     if a.ckpt is None:
         a.ckpt = next((c for c in BOUNCE_CKPTS if _os.path.exists(c)), BOUNCE_CKPTS[-1]) if a.bounce else "outputs/albert_v3_final/best.pt"
     if a.bounce and not a.sim and not a.gantry:

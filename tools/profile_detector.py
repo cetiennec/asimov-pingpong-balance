@@ -94,36 +94,40 @@ def bench(a):
 
 
 def compare(a):
-    """The Python and the Rust (albert/ball_detect_rs.py) detect_roi on the same recorded calls: same results? how fast?"""
+    """The Python and the Rust (albert/ball_detect_rs.py) detector on the same recorded calls: same results? how fast?"""
     import albert.ball_camera as bc
     import albert.ball_detect_rs as rs
     d = np.load(a.calls)
     frames, calls = d["frames"], pickle.loads(d["calls"].tobytes())
-    calls = [c for c in calls if c[1] == "detect_roi"]
-    py_detect = bc._detect
+    impl = {"python": (bc._detect, bc.refine_ball), "rust": (rs._detect, rs.refine_ball)}
 
-    def run(core):
-        bc._detect = core
-        out, per_frame = [], np.zeros(len(frames))
-        for fi, _, args, kw in calls:
+    def run(name):
+        bc._detect, refine = impl[name]
+        out, per = [], {"detect_roi": np.zeros(len(frames)), "refine_ball": np.zeros(len(frames))}
+        for fi, fn, args, kw in calls:
             t = time.perf_counter()
-            out.append(bc.detect_roi(frames[fi], *args, **kw))
-            per_frame[fi] += time.perf_counter() - t
-        return out, per_frame
+            out.append((bc.detect_roi if fn == "detect_roi" else refine)(frames[fi], *args, **kw))
+            per[fn][fi] += time.perf_counter() - t
+        return out, per
 
     res = {}
-    for name, core in (("python", py_detect), ("rust", rs._detect)):
-        run(core)  # warm up
-        res[name] = min((run(core) for _ in range(a.repeat)), key=lambda r: r[1].sum())
-    bc._detect = py_detect
-    same = sum((p is None and r is None) or (p is not None and r is not None and np.allclose(p, r, atol=1e-6))
-               for p, r in zip(res["python"][0], res["rust"][0]))
-    found = sum(p is not None for p in res["python"][0])
-    print(f"{len(calls)} detect_roi calls on {len(frames)} frames ({found} with a ball): {same}/{len(calls)} identical results")
-    for name in ("python", "rust"):
-        pf = res[name][1]
-        print(f"  {name:6s} per frame: median {1e3 * np.median(pf):.2f} ms, mean {1e3 * pf.mean():.2f} ms, p90 {1e3 * np.percentile(pf, 90):.2f} ms")
-    print(f"  speed-up (mean): {res['python'][1].sum() / res['rust'][1].sum():.1f}x")
+    for name in impl:
+        run(name)  # warm up
+        res[name] = min((run(name) for _ in range(a.repeat)), key=lambda r: sum(v.sum() for v in r[1].values()))
+    bc._detect = impl["python"][0]
+    for fn in ("detect_roi", "refine_ball"):
+        ix = [i for i, c in enumerate(calls) if c[1] == fn]
+        P, R = [res["python"][0][i] for i in ix], [res["rust"][0][i] for i in ix]
+        same = sum((p is None and r is None) or (p is not None and r is not None and np.allclose(p, r, atol=1e-6)) for p, r in zip(P, R))
+        err = [np.max(np.abs(np.subtract(p, r))) for p, r in zip(P, R) if p is not None and r is not None]
+        print(f"{fn}: {len(ix)} calls, {sum(p is not None for p in P)} found by Python, {same} identical (1e-6 px)"
+              + (f", max difference {max(err):.1e} px" if err else ""))
+    print(f"per frame ({len(frames)} frames)        median    mean     p90")
+    for name in impl:
+        for fn, v in list(res[name][1].items()) + [("total", sum(res[name][1].values()))]:
+            print(f"  {name:6s} {fn:12s}  {1e3 * np.median(v):6.2f}  {1e3 * v.mean():6.2f}  {1e3 * np.percentile(v, 90):6.2f} ms")
+    tp, tr = (sum(res[n][1].values()).sum() for n in impl)
+    print(f"speed-up (total, mean): {tp / tr:.1f}x")
 
 
 if __name__ == "__main__":

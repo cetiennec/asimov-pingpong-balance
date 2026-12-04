@@ -413,3 +413,208 @@ pub extern "C" fn bd_detect(
     }
     found.len()
 }
+
+#[inline]
+fn hsv(q: *const u8) -> (f32, f32, f32) {
+    // ball_camera._hsv for one pixel: (hue deg, saturation, value)
+    let (r, g, b) = unsafe { (*q as f32 / 255.0, *q.add(1) as f32 / 255.0, *q.add(2) as f32 / 255.0) };
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let c = (mx - mn).max(1e-6);
+    let sat = if mx > 0.0 { (mx - mn) / mx.max(1e-6) } else { 0.0 };
+    let hue = if mx == r {
+        let m = (60.0 * (g - b) / c) % 360.0;
+        if m < 0.0 { m + 360.0 } else { m }
+    } else if mx == g {
+        60.0 * (b - r) / c + 120.0
+    } else {
+        60.0 * (r - g) / c + 240.0
+    };
+    (hue, sat, mx)
+}
+
+/// Least-squares circle through points (ball_camera._circle_fit, Kasa): centred coordinates, 3x3 normal equations.
+fn circle_fit(x: &[f64], y: &[f64]) -> Option<(f64, f64, f64)> {
+    let n = x.len() as f64;
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let mut a = [[0f64; 4]; 3];
+    for (&xi, &yi) in x.iter().zip(y) {
+        let (u, v) = (xi - mx, yi - my);
+        let row = [u, v, 1.0];
+        let rhs = u * u + v * v;
+        for i in 0..3 {
+            for j in 0..3 {
+                a[i][j] += row[i] * row[j];
+            }
+            a[i][3] += row[i] * rhs;
+        }
+    }
+    for c in 0..3 {
+        let p = (c..3).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap())?;
+        a.swap(c, p);
+        if a[c][c].abs() < 1e-12 {
+            return None;
+        }
+        for i in 0..3 {
+            if i != c {
+                let f = a[i][c] / a[c][c];
+                for j in c..4 {
+                    a[i][j] -= f * a[c][j];
+                }
+            }
+        }
+    }
+    let (p, q, c) = (a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2]);
+    let (cx, cy) = (p / 2.0, q / 2.0);
+    Some((cx + mx, cy + my, (c + cx * cx + cy * cy).max(1e-9).sqrt()))
+}
+
+/// ball_camera.refine_ball. Returns 1 and (x, y, r) in out, or 0 (None).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn bd_refine(
+    rgb: *const u8, h: usize, w: usize, rs: isize, ps: isize, x0: f64, y0: f64, r0: f64, white: i32, max_sat: f64,
+    min_val: f64, hue0: f64, hue1: f64, min_sat: f64, inside_px: f64, outside_px: f64, iters: i32, shade: f64, r_hint: f64,
+    out: *mut f64,
+) -> i32 {
+    let mut r0 = r0;
+    if r_hint.is_finite() {
+        r0 = r0.max(0.9 * r_hint);
+    }
+    let rr = (2.5 * r0).ceil() as i64 + 3;
+    let (xa, ya) = ((x0 as i64 - rr).max(0), (y0 as i64 - rr).max(0));
+    let (xb, yb) = ((x0 as i64 + rr + 1).min(w as i64), (y0 as i64 + rr + 1).min(h as i64));
+    if xb - xa < 8 || yb - ya < 8 {
+        return 0;
+    }
+    let g = Grid { h: (yb - ya) as usize, w: (xb - xa) as usize };
+    let (xa, ya) = (xa as usize, ya as usize);
+    let n = g.h * g.w;
+    let min_val = (min_val * shade) as f32;
+    let (max_sat, hue0, hue1, min_sat) = (max_sat as f32, hue0 as f32, hue1 as f32, min_sat as f32);
+    let mut col = vec![false; n];
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let q = unsafe { rgb.offset((y + ya) as isize * rs + (x + xa) as isize * ps) };
+            col[y * g.w + x] = if white != 0 {
+                let (r, gg, b) = unsafe { (*q, *q.add(1), *q.add(2)) };
+                let (mx, mn) = (r.max(gg).max(b) as f32, r.min(gg).min(b) as f32);
+                let (val, sat) = (mx / 255.0, (mx - mn) / mx.max(1e-3));
+                sat <= max_sat && val >= min_val
+            } else {
+                let (hue, sat, val) = hsv(q);
+                hue >= hue0 && hue <= hue1 && sat >= min_sat && val >= min_val
+            };
+        }
+    }
+    let col = dilate(&erode(&col, &g), &g);
+    let (lab, nl) = label4(&col, &g);
+    if nl == 0 {
+        return 0;
+    }
+    let (cx, cy) = (x0 - xa as f64, y0 - ya as f64);
+    let lim = (0.6 * r0) * (0.6 * r0);
+    let mut counts = vec![0u32; nl + 1];
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let i = y * g.w + x;
+            if col[i] && (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2) <= lim {
+                counts[lab[i] as usize] += 1;
+            }
+        }
+    }
+    counts[0] = 0;
+    let k = (0..=nl).fold(0, |a, j| if counts[j] > counts[a] { j } else { a });
+    if counts[k] == 0 {
+        return 0;
+    }
+    // the blob, holes filled (background not 4-connected to the crop's border)
+    let m: Vec<bool> = lab.iter().map(|&l| l as usize == k).collect();
+    let mut outside = vec![false; n];
+    let mut stack: Vec<usize> = vec![];
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let i = y * g.w + x;
+            if (y == 0 || x == 0 || y + 1 == g.h || x + 1 == g.w) && !m[i] {
+                outside[i] = true;
+                stack.push(i);
+            }
+        }
+    }
+    while let Some(i) = stack.pop() {
+        let (y, x) = (i / g.w, i % g.w);
+        for (ok, j) in [(x > 0, i.wrapping_sub(1)), (x + 1 < g.w, i + 1), (y > 0, i.wrapping_sub(g.w)), (y + 1 < g.h, i + g.w)] {
+            if ok && !m[j] && !outside[j] {
+                outside[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    let blob: Vec<bool> = outside.iter().map(|&o| !o).collect();
+    let er = erode(&blob, &g);
+    let (mut xs, mut ys) = (vec![], vec![]);
+    let (mut sbx, mut sby, mut nb) = (0f64, 0f64, 0usize);
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let i = y * g.w + x;
+            if blob[i] {
+                sbx += x as f64;
+                sby += y as f64;
+                nb += 1;
+                if !er[i] && y > 0 && x > 0 && y + 1 < g.h && x + 1 < g.w {
+                    xs.push(x as f64);
+                    ys.push(y as f64);
+                }
+            }
+        }
+    }
+    if xs.len() < 12 {
+        return 0;
+    }
+    let mut fr = (nb as f64 / PI).sqrt();
+    let (mut fx, mut fy);
+    if fr < 1.5 * r0 {
+        fx = sbx / nb as f64;
+        fy = sby / nb as f64;
+        fr *= 1.05;
+    } else {
+        fx = cx;
+        fy = cy;
+        fr = 1.08 * r0;
+    }
+    let (mut kx, mut ky) = (Vec::with_capacity(xs.len()), Vec::with_capacity(xs.len()));
+    for it in 0..iters {
+        let band = 0.4 * r0 * 0.5f64.powi(it);
+        let (lo, hi) = (-inside_px.max(band), outside_px.max(band));
+        kx.clear();
+        ky.clear();
+        for (&x, &y) in xs.iter().zip(&ys) {
+            let d = (x - fx).hypot(y - fy) - fr;
+            if d > lo && d < hi {
+                kx.push(x);
+                ky.push(y);
+            }
+        }
+        if kx.len() < 12 {
+            return 0;
+        }
+        match circle_fit(&kx, &ky) {
+            Some((a, b, c)) => {
+                fx = a;
+                fy = b;
+                fr = c;
+            }
+            None => return 0,
+        }
+    }
+    fr += 0.5;
+    if !(0.8 * r0 <= fr && fr <= 1.6 * r0) || (fx - cx).hypot(fy - cy) > 0.8 * r0 {
+        return 0;
+    }
+    unsafe {
+        *out = fx + xa as f64;
+        *out.add(1) = fy + ya as f64;
+        *out.add(2) = fr;
+    }
+    1
+}

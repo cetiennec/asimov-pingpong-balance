@@ -420,3 +420,14 @@ with `albert.measure_latency --direct-camera`, or fit it from a run's predictor 
 (`auto_exposure` manual, e.g. 5-10 ms) would make it constant and also cut the motion blur on the ball in the air.
 `run_policy --direct-camera` and `measure_latency --direct-camera` connect over UDP only (Edge publishes no camera then).
 While Edge's camera is off there is no live view; run recordings still work.
+
+## 2026-12-04: the detector in Rust (`--rust-detector`)
+
+`rust/ball_detect` ports `ball_camera._detect` (colour masks, blade region, blobs, ring test, brightness split) and
+`refine_ball` to Rust, called through ctypes (`albert/ball_detect_rs.py`; build with `cargo build --release` in
+`rust/ball_detect`). On 120 recorded sim frames (`tools/profile_detector.py record`, then `compare`) all 197 calls give the
+same result (refine within 3e-11 px); per frame on the Mac 3.78 -> 0.64 ms mean, 7.5 -> 1.05 ms p90 (5.9x). In the whole sim
+run (`run_policy --sim --bounce 0.03 0.03 --hand --duration 90`, seed 3) the detector line goes 4.8 -> 1.3 ms median and
+11.0 -> 2.0 ms p95, and every catch, bounce and estimate is identical (the sim's camera delay is modelled, not the detector's
+real time, so the sim cannot show the gain). The Pi (~10x slower in Python: 35-55 ms) is where it should matter: not yet
+built or measured there (`cargo` on the Pi, then `tools/profile_detector.py compare` and a run with `--rust-detector`).
