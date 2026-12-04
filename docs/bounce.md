@@ -431,3 +431,17 @@ run (`run_policy --sim --bounce 0.03 0.03 --hand --duration 90`, seed 3) the det
 11.0 -> 2.0 ms p95, and every catch, bounce and estimate is identical (the sim's camera delay is modelled, not the detector's
 real time, so the sim cannot show the gain). The Pi (~10x slower in Python: 35-55 ms) is where it should matter: not yet
 built or measured there (`cargo` on the Pi, then `tools/profile_detector.py compare` and a run with `--rust-detector`).
+
+## 2026-12-04: delay jitter the predictor does not know about (HF Job, `jobs/bounce-jitter-f8780ce`)
+
+`SIM_CAM_JITTER` = sd of a per-frame delay the estimator is not told about, `albert_bounce_v2`, 6 seeds x 60 s, 3 cm:
+
+| setup | jitter | kept per drop | bouncing of 60 s | est mm |
+|---|---|---|---|---|
+| nominal (22 fps, 105 ms) | 0 | 14.5 s | 51.8 s | 4.6 |
+| nominal | 15 ms | 10.1 s | 48.7 s | 4.9 |
+| nominal | 30 ms | 7.2 s | 42.6 s | 5.6 |
+| robot (17 fps, 165 ms, half the in-air frames lost) | 0 / 15 / 30 ms | 2.2 / 2.5 / 3.6 s | 15.6 / 14.7 / 21.6 s | 12-15 |
+
+Unknown jitter costs a little with a good camera (30 ms: -18 % bouncing) and nothing visible under the robot's delay (noise
+of 6 seeds). The direct camera's kernel stamps leave only the exposure's variation unknown (a few ms).
