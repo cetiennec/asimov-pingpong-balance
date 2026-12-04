@@ -366,10 +366,13 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         def _detector():
             """Each new camera frame -> ball (u, w) on the blade, paired with the arm pose at its capture time."""
             last = None
+            wait_new = getattr(cam_src, "wait_new", None)  # direct camera: woken by each new frame (else polled every 3 ms)
             while not det_stop.is_set():
-                f = cam_src.latest()
+                f = wait_new(last) if wait_new else cam_src.latest()
                 if f is None or f.received_at == last:
-                    time.sleep(0.003); continue
+                    if not wait_new:
+                        time.sleep(0.003)
+                    continue
                 last = f.received_at
                 age_pick = getattr(f, "age_s", np.nan)  # decoded and converted -> picked up by the detector
                 t_cap = f.captured_at - a.direct_cam_offset if hasattr(f, "captured_at") else f.received_at - a.cam_latency

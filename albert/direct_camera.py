@@ -62,6 +62,7 @@ class DirectCamera:
             raise
         self._latest, self._stop, self.n = None, threading.Event(), 0
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)  # wait_new(): the detector wakes as soon as a frame arrives
         self._t = threading.Thread(target=self._loop, daemon=True)
         self._t.start()
 
@@ -74,14 +75,22 @@ class DirectCamera:
                 now = time.monotonic()
                 self.n += 1
                 f = DirectFrame(bytes(fr), fr.timestamp, now, fr.frame_nb)
-                with self._lock:
+                with self._cond:
                     self._latest = f
+                    self._cond.notify_all()
         finally:
             self._dev.close()
 
     def latest(self):
         with self._lock:
             return self._latest
+
+    def wait_new(self, after=None, timeout=0.1):
+        """The newest frame whose received_at is not `after` (the last one used), waiting up to timeout s for it; else None."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._latest is not None and self._latest.received_at != after, timeout)
+            f = self._latest
+        return f if f is not None and f.received_at != after else None
 
     def close(self):
         self._stop.set()
