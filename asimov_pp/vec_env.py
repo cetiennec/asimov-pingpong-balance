@@ -45,7 +45,7 @@ def _worker(conn, env_kwargs, seeds):
 
 class VecBalanceEnv:
     def __init__(self, n_workers=16, envs_per_worker=16, seed=0, **env_kwargs):
-        from asimov_pp.env import BOUNCE_OBS_DIM, OBS_DIM, PRIV_DIM
+        from asimov_pp.env import BOUNCE_OBS_DIM, OBS_DIM, PLAN_DIM, PRIV_DIM
 
         ctx = mp.get_context("spawn")
         self.n_envs, self.per = n_workers * envs_per_worker, envs_per_worker
@@ -56,7 +56,8 @@ class VecBalanceEnv:
             p = ctx.Process(target=_worker, args=(child, env_kwargs, seeds), daemon=True)
             p.start(); child.close()
             self.conns.append(parent); self.procs.append(p)
-        self.obs_dim, self.act_dim = (OBS_DIM if env_kwargs.get("bounce") is None else BOUNCE_OBS_DIM), 5
+        self.obs_dim, self.act_dim = (OBS_DIM if env_kwargs.get("bounce") is None
+                                      else BOUNCE_OBS_DIM + PLAN_DIM * bool(env_kwargs.get("plan_obs"))), 5
         self.full_dim = self.obs_dim + (PRIV_DIM if env_kwargs.get("privileged") else 0)  # what step() returns
 
     def reset(self):

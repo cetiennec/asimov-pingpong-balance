@@ -50,7 +50,7 @@ from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov,
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
                            PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw,
-                           uses_paddle_acc)
+                           uses_paddle_acc, uses_plan_obs)
 from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
@@ -221,7 +221,7 @@ def main():
     else:
         policy = load_policy(a.ckpt)
     if a.bounce:
-        obs_b = BounceObsBuilder(kin, target=a.bounce[0])
+        obs_b = BounceObsBuilder(kin, target=a.bounce[0], plan=uses_plan_obs(a.ckpt))
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
     else:
         paddle_acc = a.controller == "mpc" or uses_paddle_acc(a.ckpt)  # the predictor the controller was made with

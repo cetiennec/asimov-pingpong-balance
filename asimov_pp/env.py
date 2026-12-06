@@ -28,6 +28,9 @@ calibration; out-of-image frames are lost) and a 3D hybrid predictor (estimator.
 the ball now. Inputs [0:4] are the predictor's ball in the blade frame as above (u, w, vu, vw relative to the blade); three
 more go before the action history:
     [25:28] ball height above the blade / 0.1 m, its normal velocity relative to the blade / 2 m/s, target apex / 0.1 m
+With plan_obs (train.py --plan-obs, BOUNCE_OBS_DIM + PLAN_DIM = 47 inputs), four more after those, before the action history:
+    [28:32] the bouncing MPC's hit plan computed from the inputs above (plan_features): time to the next impact / 0.25 s,
+            the blade tilt wanted at it (blade x, y) / 0.25 rad, the blade's upward speed wanted at it / 0.35 m/s
 """
 from __future__ import annotations
 
@@ -56,6 +59,30 @@ OBS_DIM = 25 + 5 * ACT_HIST
 BOUNCE_EXTRA = 3
 BOUNCE_OBS_DIM = OBS_DIM + BOUNCE_EXTRA
 PRIV_DIM = 15
+PLAN_DIM = 4
+
+
+def plan_features(ball, extra, e=0.87, k_t=0.88, kappa=0.6, n_max=0.25):
+    """The bouncing MPC's hit plan (albert/bounce_mpc.py, step 2) from the bounce observation's own ball inputs (ball = obs[0:4],
+    extra = obs[25:28]), so the training env and Albert (albert/common.BounceObsBuilder) compute it alike. In the blade frame,
+    gravity taken along the blade's normal (the blade tilts < 0.25 rad): the ball meets the blade after t_i, with normal speed
+    v_in; to reach the target apex H it must leave at v_out = sqrt(2 g H), and sideways so that it comes back kappa of the way to
+    the centre after its flight. Restitution e and tangential speed kept x k_t (the MPC's sim fits) then give the blade's tilt
+    n (x, y) and upward speed v_p wanted at the impact:
+        n_xy = (v'_xy - k_t v_in_xy) / (v_out - v_in),   v_p = (v_out + e v_in) / (1 + e)
+    A ball lying on the blade gets t_i = 0 (the launch). Returns PLAN_DIM values (t_i / 0.25 s, n / 0.25 rad, v_p / 0.35 m/s)."""
+    p = np.array([ball[0], ball[1]]) * BLADE_R
+    v = np.array([ball[2], ball[3]]) * 0.5
+    h, vz, H = max(float(extra[0]) * 0.1, 0.0), float(extra[1]) * 2.0, max(float(extra[2]) * 0.1, 0.005)
+    root = np.sqrt(vz * vz + 2 * G * h)
+    t_i = (vz + root) / G
+    v_in = -root
+    v_out = np.sqrt(2 * G * H)
+    p_i = p + v * t_i
+    v_xy = -kappa * p_i / (2 * v_out / G)
+    n = np.clip((v_xy - k_t * v) / (v_out - v_in), -n_max, n_max)
+    v_p = (v_out + e * v_in) / (1 + e)
+    return np.clip([min(t_i, 0.75) / 0.25, n[0] / 0.25, n[1] / 0.25, v_p / 0.35], -3.0, 3.0)
 # Albert's head camera (albert/camera_calibration.json, neck at common.NECK_YAW / NECK_PITCH) in the torso frame
 # (waist_yaw_link): optical centre, and rotation torso <- camera (OpenCV axes: x right, y down, z forward). Pinhole, 1280 x 720.
 CAM_IN_TORSO = np.array([-0.01335, -0.05492, 0.38433])
@@ -176,7 +203,7 @@ class BalanceEnv:
                  ball_start=(0.02, 0.03), estimator: str = "fd", act_latency=None,
                  seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0, cam_lat_jitter: float = 0.0,
                  tilt_bias: float = 0.0, stand_gravity2=None, bounce=None, p_rest: float = 0.3, privileged: bool = False,
-                 cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False,
+                 cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False, plan_obs: bool = False,
                  model: mujoco.MjModel | None = None):
         self.task = STAGES[task] if isinstance(task, str) else task
         self.domain_rand, self.ball_noise, self.max_latency, self.home_penalty = domain_rand, ball_noise, max_latency, home_penalty
@@ -203,6 +230,7 @@ class BalanceEnv:
         # policies up to albert_v3_final learnt with the filter that ignores it (train.py --kf-paddle-acc turns it on).
         # The MPC (albert/mpc.py) moves the blade sideways and needs it.
         self.kf_paddle_acc = kf_paddle_acc
+        self.plan_obs = plan_obs and bounce is not None  # bounce: + the MPC's hit plan (plan_features)
         self._pc_hist = []
         self.rest_ends = True  # bounce stage: a ball at rest for 0.5 s ends the episode (evaluation may switch it off)
         if self.bounce is not None and camera_obs:
@@ -279,7 +307,7 @@ class BalanceEnv:
         self._arm_dyns = [dict(kp=np.array(d["kp_scale"]), kd=np.array(d["kd_scale"]), fric=np.array(d["friction"])) for d in dyns]
         self.arm_dyn = self._arm_dyns[0] if self._arm_dyns else None
         self._apply_arm(1.0, 1.0, 1.0, 1.0)
-        self.obs_dim, self.act_dim = (OBS_DIM if self.bounce is None else BOUNCE_OBS_DIM), 5
+        self.obs_dim, self.act_dim = (OBS_DIM if self.bounce is None else BOUNCE_OBS_DIM + PLAN_DIM * self.plan_obs), 5
         self.target, self._extra, self._drag = 0.0, np.zeros(BOUNCE_EXTRA), K_DRAG
         self.torso_id = m.body("waist_yaw_link").id
         self._fd = FdVel()
@@ -746,7 +774,7 @@ class BalanceEnv:
         if self.domain_rand:  # IMU orientation error ~1 deg
             g_blade = g_blade + self.rng.normal(0, 0.015, 3)
         gyro, acc = self._imu(self.t)
-        extra = () if self.bounce is None else (self._extra,)
+        extra = () if self.bounce is None else (self._extra,) + ((plan_features(self._ball_obs, self._extra),) if self.plan_obs else ())
         return np.concatenate([
             self._ball_obs, g_blade, gyro * 0.25, acc / G,
             (d.qpos[self.q_adr] - self.home_q) / 0.3, d.qvel[self.v_adr] * 0.1, self._clock[self.t], *extra, self._hist.ravel(),

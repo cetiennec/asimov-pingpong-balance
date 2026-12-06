@@ -64,6 +64,8 @@ def main():
                    "several: one per episode")
     p.add_argument("--kf-paddle-acc", action="store_true", help="--estimator kf: the predictor also gets the blade's in-plane "
                    "acceleration from the arm's forward kinematics (KF_PARAMS_ACC); saved in args.json, run_policy follows it")
+    p.add_argument("--plan-obs", action="store_true", help="bounce: the policy also gets the bouncing MPC's hit plan (env.plan_features, "
+                   "4 inputs after the bounce ones); saved in args.json, run_policy follows it")
     p.add_argument("--cam-outliers", type=float, default=0.0, help="up to this share of camera detections 1-3 cm off")
     p.add_argument("--cam-drops", type=float, default=0.0, help="up to this share of frames lost (and gaps 0.15-0.4 s)")
     p.add_argument("--cam-lat-jitter", type=float, default=0.0, help="camera: up to this sd (s) of per-frame delay the estimator does not know about")
@@ -87,27 +89,24 @@ def main():
                         home_q=a.home_q, stand_gravity=a.stand_gravity, ball_start=a.ball_start,
                         estimator=a.estimator, act_latency=a.act_latency, arm_dyn=a.arm_dyn,
                         cam_outliers=a.cam_outliers, cam_drops=a.cam_drops, cam_air_miss=a.cam_air_miss, cam_lat_jitter=a.cam_lat_jitter, kf_noise_px=a.kf_noise_px, tilt_bias=a.tilt_bias,
-                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc)
+                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc, plan_obs=a.plan_obs)
     N, T = env.n_envs, a.steps
     ac = ActorCritic(env.obs_dim, env.act_dim, critic_dim=env.full_dim)
     if a.init:
         ck = torch.load(a.init, map_location="cpu", weights_only=True)
         sd, own = ck["model"], ac.state_dict()
+        old_obs, new_obs = sd["actor.0.weight"].shape[1], env.obs_dim  # the policy's inputs (a critic may have privileged ones after)
+        d = new_obs - old_obs
+        assert d >= 0, f"{a.init} has {old_obs} inputs, more than this env's {new_obs}"
+        keep = {38: 23, 40: 25}.get(old_obs, 28)  # new inputs go here, before the action history: 38: the gait clock (23:25),
+        # 40: the bounce inputs (25:28), 43: the hit plan (28:32)
         for k in ("actor.0.weight", "critic.0.weight"):
             v, w = sd[k], torch.zeros_like(own[k])
-            old, new = v.shape[1], env.obs_dim  # the policy's inputs (the critic may have privileged ones after them)
-            if old > new:  # a privileged critic loaded into a plain one
-                v = v[:, :new]; old = new
-            if old < new:  # new observation inputs (inserted before the action history): zero weights at first
-                keep = 23 if old == 38 else 25  # 38: before the gait clock (23:25); 40: before the bounce inputs (25:28)
-                w[:, :keep] = v[:, :keep]; w[:, new - (old - keep):new] = v[:, keep:]
-                print(f"{k}: {old} -> {new} inputs (inputs {keep}:{keep + new - old} added, zero-initialised)")
-            else:
-                w[:, :new] = v
-            if own[k].shape[1] > new and sd[k].shape[1] > env.obs_dim:  # privileged inputs carried over
-                w[:, new:] = sd[k][:, new:own[k].shape[1]]
-            elif own[k].shape[1] > new:
-                print(f"{k}: + {own[k].shape[1] - new} privileged inputs (zero-initialised)")
+            w[:, :keep] = v[:, :keep]; w[:, keep + d:new_obs] = v[:, keep:old_obs]
+            p_old, p_new = v.shape[1] - old_obs, w.shape[1] - new_obs  # privileged inputs
+            w[:, new_obs:new_obs + min(p_old, p_new)] = v[:, old_obs:old_obs + min(p_old, p_new)]
+            print(f"{k}: {v.shape[1]} -> {w.shape[1]} inputs" + (f" (inputs {keep}:{keep + d} added" if d else " (")
+                  + (f", privileged {p_old} -> {p_new}" if p_old != p_new else "") + ", new ones zero-initialised)")
             sd[k] = w
         ac.load_state_dict(sd)
         with torch.no_grad():

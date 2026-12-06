@@ -189,8 +189,9 @@ class BounceObsBuilder(ObsBuilder):
     from the arm model. ball() gives (u, w, vu, vw) on the blade like ObsBuilder (for the logs and the loss test);
     height() the ball's height above the blade and its normal speed relative to it."""
 
-    def __init__(self, kin: Kinematics, target=0.03):
+    def __init__(self, kin: Kinematics, target=0.03, plan=False):
         super().__init__(kin)
+        self.plan = plan  # the policy also gets the MPC's hit plan (trained with --plan-obs: asimov_pp.env.plan_features)
         from asimov_pp.estimator import KF3_PARAMS, BallKF3D
         self.kf = BallKF3D(dt=DT, **KF3_PARAMS)
         self.target = target
@@ -239,6 +240,9 @@ class BounceObsBuilder(ObsBuilder):
             ball = np.array([rel[0] / BLADE_R, rel[1] / BLADE_R, vrel[0] / 0.5, vrel[1] / 0.5])
             extra = np.array([(rel[2] - BALL_R - BLADE_HT) / 0.1, vrel[2] / 2.0, self.target / 0.1])
         acc = -np.asarray(gravity_body, np.float64)
+        if self.plan:
+            from asimov_pp.env import plan_features
+            extra = np.r_[extra, plan_features(ball, extra)]
         return np.concatenate([ball, g_blade, np.asarray(gyro) * 0.25, acc, (np.asarray(q_arm) - HOME) / 0.3,
                                np.asarray(qd_arm) * 0.1, np.zeros(2), extra, self.hist.ravel()]).astype(np.float32)
 
@@ -248,6 +252,14 @@ def uses_paddle_acc(ckpt):
     the args.json next to the checkpoint; False for older policies, or a checkpoint without it."""
     try:
         return bool(json.loads((Path(ckpt).parent / "args.json").read_text()).get("kf_paddle_acc", False))
+    except (OSError, ValueError):
+        return False
+
+
+def uses_plan_obs(ckpt):
+    """Was this bounce policy trained with the MPC's hit plan as inputs (train.py --plan-obs)? From args.json, like uses_paddle_acc."""
+    try:
+        return bool(json.loads((Path(ckpt).parent / "args.json").read_text()).get("plan_obs", False))
     except (OSError, ValueError):
         return False
 
