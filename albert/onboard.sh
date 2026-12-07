@@ -14,6 +14,10 @@ DIR=asimov-pingpong-balance
 rsync -azu -e "ssh -o BatchMode=yes" "$PI:$DIR/albert/*.json" albert/ 2>/dev/null || true
 rsync -az --checksum -e "ssh -o BatchMode=yes" --exclude "__pycache__" --exclude "logs" albert asimov_pp "$PI:$DIR/"
 rsync -az -e "ssh -o BatchMode=yes" --exclude "*.pt.tmp" --exclude "last.pt" $(ls -d outputs/albert_v3_final outputs/albert_v4 outputs/albert_v2A outputs/albert_bounce_v2 outputs/albert_bounce 2>/dev/null) "$PI:$DIR/outputs/" 2>/dev/null || true
+SO=rust/ball_detect/target/aarch64-unknown-linux-gnu/release/libball_detect.so  # the Rust detector (--rust-detector), built by
+if [ -f $SO ]; then                                                             # rust/ball_detect/build_pi.sh
+  ssh -o BatchMode=yes "$PI" "mkdir -p $DIR/rust/ball_detect/target/release" && rsync -az -e "ssh -o BatchMode=yes" $SO "$PI:$DIR/rust/ball_detect/target/release/"
+fi
 MOD=$1; shift
 ssh -t "$PI" "cd $DIR && OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python -u -m $MOD $*" || true
 mkdir -p logs/onboard

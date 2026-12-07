@@ -485,3 +485,16 @@ The plan changes nothing: v5 = v4 within the spread. The policy already gets the
 ball estimate (bouncing time follows the estimate's error) and the arm, not the planning. The rows with half the frames lost
 are not repeatable run to run (v2 46.6 -> 47.3 s, v4 31.0 -> 38.4 s against the 2026-12-04 eval; the dropped frames are random
 and not seeded), so the v4 vs v2 gap there is mostly noise; the rows with none lost repeat exactly. Keep `albert_bounce_v2`.
+
+## 2026-12-07: on Albert's Pi (no joint control)
+
+* **Rust detector on the Pi** (cross-built on the Mac: `rust/ball_detect/build_pi.sh`; the Pi has no Rust toolchain;
+  `albert/onboard.sh` copies the library). `tools.profile_detector compare` on the 120 recorded sim frames: all 197 calls
+  identical; per frame 9.62 -> 1.79 ms mean, 18.3 -> 2.9 ms p90 (5.4x). On 60 live 1280 x 720 camera frames, whole-frame
+  `detect`: step 4 17.6 -> 4.5 ms median, step 2 90.7 -> 18.0 ms, outputs identical on every frame.
+* **Camera:** MJPEG at most 30 fps at every size (1920x1080, 1280x720, 640x480, 640x360, 320x240): no 60 fps mode. Exposure
+  is automatic (aperture priority, 15.6 ms default; `exposure_time_absolute` in 100 us, 1-5000, settable with
+  `auto_exposure=1`); a fixed shorter exposure is not tried yet (darker image: the detector's `min_val` would need checking).
+* **Direct camera** (Edge runs with `--no-camera`): 31.2 fps by kernel stamp, none skipped; kernel stamp -> dequeued 28.2 ms
+  median, -> decoded 37.7 ms (decode 7.8 ms). As on 12-02.
+* Not done (needs the gantry, the E-Stop and the user): B9 = bounce with `--direct-camera --rust-detector`, `albert_bounce_v2`.
