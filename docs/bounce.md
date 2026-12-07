@@ -622,3 +622,10 @@ frames per flight against ~5 at 3 cm, more time for the arm per hit) needs a pol
 catch, best 3.1 s / 22 and 3.5 s / 18. With room to grow, the correction pulls the ball back towards the centre as it learns:
 catches 1-9 sat at (-2.3, +2.5) cm on average (unweighted mean of the catches), 0.82 s and 4.6 apexes each; catches 10-18 at (-0.4, +1.0) cm, 1.87 s and
 11.6 apexes. (The correction's value is printed by the run, not logged: add it to the log.)
+
+**The correction is now kept between runs and logged** (`run_policy`, 12-07): written to `albert/tilt_correction.json`
+(`_sim.json` in sim; not in git, synced back by onboard.sh like the calibrations) at each catch's end and at the session's
+end, and the next `--tilt-adapt` run starts from it (`--tilt-adapt-init zero` after moving the paddle in its holder). The
+control log has `corr_u`, `corr_w` (unit g). Sim check, 1.15 deg offset, two 20 s runs in a row: the second started at
+(-1.6, +2.4) deg and bounced 13.0 s against 7.4. It kept growing, to (-2.9, +4.1) deg, past the offset: the integrator has no
+leak, so it also takes up the policy's own centring bias; if it sits at the bound on Albert, a leak or a lower gain is next.

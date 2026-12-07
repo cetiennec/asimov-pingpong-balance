@@ -60,6 +60,30 @@ REST_FRAMES = 6  # bounce mode: the radius scale is measured on a ball seen at t
 AIR_HEIGHT = 0.25  # bounce mode: the detector searches up to this far above the blade (m)
 
 
+def _tilt_file(a):
+    from pathlib import Path
+    return Path(__file__).resolve().parent / ("tilt_correction_sim.json" if a.sim else "tilt_correction.json")
+
+
+def load_tilt_correction(a):
+    """--tilt-adapt: the correction the last run left (unit g, blade u and w), or zeros (--tilt-adapt-init zero, or none saved)."""
+    f = _tilt_file(a)
+    if a.tilt_adapt_init == "zero" or not f.exists():
+        print("tilt correction: starts at zero")
+        return np.zeros(2)
+    j = json.loads(f.read_text())
+    g = np.clip(np.array(j["g_corr"], float), -a.tilt_adapt_max, a.tilt_adapt_max)
+    print(f"tilt correction: starts at u {np.degrees(g[0]):+.2f}, w {np.degrees(g[1]):+.2f} deg ({f.name}, {j.get('updated', '?')}, "
+          f"{j.get('run', '?')}; --tilt-adapt-init zero after moving the paddle)")
+    return g
+
+
+def save_tilt_correction(a, g):
+    import datetime
+    _tilt_file(a).write_text(json.dumps(dict(g_corr=[float(g[0]), float(g[1])], deg=[float(np.degrees(g[0])), float(np.degrees(g[1]))],
+                                            updated=datetime.datetime.now().isoformat(timespec="seconds"), run=a.log), indent=1))
+
+
 def bounce_stats(h, period=PERIOD):
     """From a ball-height series (m above the blade, one value per control step): the apexes (local maxima above 1 cm)."""
     h = np.asarray(h, float)
@@ -109,6 +133,9 @@ def main():
                    "the predictor's ball, unit g per s per blade radius) and add it to the policy's blade gravity, so the policy tilts "
                    "against it. Kept across catches. 0: off. 0.03 tried in sim (docs/bounce.md)")
     p.add_argument("--tilt-adapt-max", type=float, default=0.06, help="--tilt-adapt: bound of the correction (unit g; 0.06 = 3.4 deg)")
+    p.add_argument("--tilt-adapt-init", choices=["saved", "zero"], default="saved",
+                   help="--tilt-adapt: start from the correction the last run saved (albert/tilt_correction.json, or _sim.json with "
+                   "--sim; written at each catch's end) or from zero (after moving the paddle in its holder)")
     p.add_argument("--kf3", nargs="*", default=[], metavar="NAME=VALUE",
                    help="bounce mode: the 3D ball predictor's parameters (asimov_pp.estimator.KF3_PARAMS) changed for this run, e.g. "
                    "restitution=0.75 gate=4.5 reset_after=5 (from replaying B9/B10 with tools/replay_bounce_kf.py: the real paddle "
@@ -234,6 +261,8 @@ def main():
                                  kf_params={k: float(v) for k, v in (kv.split("=") for kv in a.kf3)})
         if a.kf3:
             print(f"ball predictor: {' '.join(a.kf3)}")
+        if a.tilt_adapt:
+            obs_b.g_corr = load_tilt_correction(a)
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
     else:
         paddle_acc = a.controller == "mpc" or uses_paddle_acc(a.ckpt)  # the predictor the controller was made with
@@ -252,7 +281,7 @@ def main():
             return
         saved.append(True)
         hdr = (["t", "balancing", "ball_u", "ball_w"] + [f"q_{j}" for j in ARM_JOINTS] + [f"a{i}" for i in range(5)]
-               + ["t_state", "g_u", "g_w"] + (["ball_h", "ball_vh", "target"] + (["true_h"] if a.sim else []) if a.bounce else [])
+               + ["t_state", "g_u", "g_w"] + (["ball_h", "ball_vh", "target"] + (["true_h"] if a.sim else []) + ["corr_u", "corr_w"] if a.bounce else [])
                + (["true_u", "true_w"] if a.sim else []))
         with open(a.log.replace(".csv", "_frames.csv"), "w", newline="") as fh:
             csv.writer(fh).writerows([["t", "t_capture", "det_u", "det_w", "mode", "accepted", "kf_u", "kf_w", "kf_vu", "kf_vw",
@@ -760,6 +789,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                             print(f"  ball lost after {t - t_start_bal:.1f} s: WAIT (arm glides back to home), put the ball back"
                                   + (f" (tilt correction u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg)"
                                      if a.bounce and a.tilt_adapt else ""))
+                        if a.bounce and a.tilt_adapt:
+                            save_tilt_correction(a, obs_b.g_corr)
                         mode, recent, t_rearm = "wait", [], t + 0.5
                         if a.bounce:  # the predictor starts again from the next drop
                             obs_b.reset(); n_track, rest_wait, rest_run = 0, 0, 0
@@ -780,7 +811,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 robot.trajectory(cmd, **gains); last_cmd = cmd
                 bh = (obs_b.height() or (np.nan, np.nan)) if a.bounce else None
                 rows.append([t, mode == "balance", *last_uw, *q_arm, *act, t_now, *(obs_b._R.T @ [0, 0, -1.0])[:2]]
-                            + ([*bh, obs_b.target] + ([robot.ball_height_truth()[0]] if a.sim else []) if a.bounce else [])
+                            + ([*bh, obs_b.target] + ([robot.ball_height_truth()[0]] if a.sim else []) + [*obs_b.g_corr] if a.bounce else [])
                             + ([*robot.ball_truth()] if a.sim else []))
                 if new_frame:  # every camera frame: what the detector said, whether the predictor took it, the estimate
                     last_logged = t_cap
@@ -834,6 +865,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total")
+        if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt
+            save_tilt_correction(a, obs_b.g_corr)
+            print(f"tilt correction: u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg, saved for the next run")
         if a.bounce and rows:
             if a.refine:
                 print(f"detector: ball on the blade {det_stats['coarse_blade']}, in the air {det_stats['coarse_air']} frames; "

@@ -31,3 +31,6 @@ albert/camera_calibration_before_*.json
 albert/camera_calibration_rejected.json
 albert/calibration_view.png
 albert/status_*.png
+
+# run_policy --tilt-adapt: the learnt paddle flat correction, carried between runs (changes every run)
+albert/tilt_correction*.json
