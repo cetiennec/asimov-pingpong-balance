@@ -597,3 +597,16 @@ Sim, direct camera (31 fps, 78 ms, 5 ms jitter), 3 seeds x 60 s:
 
 A 1.15 deg flat error costs 45 % of the bouncing; the correction recovers all of it and more: even with no offset it finds
 0.5-2 deg (the policy's own centring bias in the sim) and bounces longer. Next: B13 = B12 + `--tilt-adapt 0.03`.
+
+## 2026-12-07: B13 = B12 + `--tilt-adapt 0.03` (90 s)
+
+17 catches, 1.20 s per catch (median 1.04), 20.4 s bouncing of 90 (B12: 10.6 of 60), 7.1 apexes per catch, best catches
+3.9 s / 26 and 3.8 s / 18. The correction grew towards (u-, w+) as in sim, but reached its bound (3.44 deg per axis, 0.06 g)
+by catch 10 and stayed there; the ball still sat at (-1.6, +1.5) cm on average: on Albert the policy leans less against a
+given correction than in sim (sim settled at 1-2 deg). Next: a higher bound (--tilt-adapt-max 0.1).
+
+**"It does not see the ball on the paddle and does not start"** (the user): the long stretches without detection while
+waiting are the ball in the hand or away (camera video). One real miss: the ball resting at the blade's far edge, found in
+73 % of the frames around it: the on-blade test wants red rubber around 35 % of the ball's ring (`min_red_ring`), and at the
+edge half of it is carpet. Also by design a catch starts only on a falling ball (dropped from a few cm), not on one put down
+and left: a resting ball needs the launch move (not built yet).
