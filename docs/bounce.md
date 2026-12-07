@@ -498,3 +498,19 @@ and not seeded), so the v4 vs v2 gap there is mostly noise; the rows with none l
 * **Direct camera** (Edge runs with `--no-camera`): 31.2 fps by kernel stamp, none skipped; kernel stamp -> dequeued 28.2 ms
   median, -> decoded 37.7 ms (decode 7.8 ms). As on 12-02.
 * Not done (needs the gantry, the E-Stop and the user): B9 = bounce with `--direct-camera --rust-detector`, `albert_bounce_v2`.
+
+## 2026-12-07: B9 on the gantry (`--direct-camera --rust-detector`, `albert_bounce_v2`, 60 s, `logs/onboard/B9*`)
+
+| Run | Camera | Detector | Catches | Per catch | Bouncing |
+|---|---|---|---|---|---|
+| B8 | Edge/LiveKit, 16.9 fps, ~165 ms | Python, 52 ms/frame | 18 | 0.8 s, 5.4 bounces | - |
+| **B9** | **direct, 31 fps, 74 ms capture -> use (p90 82)** | **Rust, 4.3 ms/frame (p95 6.4)** | **13** | **0.5 s, 1.8 bounces** | **6.3 s of 60** |
+
+The perception is now fast (no frame skipped, the detector took every frame) and the ball is seen: 171 of the 189
+bouncing frames have a detection, 50 of 56 with the predictor at 2-5 cm, 22 of 30 above 5 cm. But the predictor
+**rejects** them more the higher the ball: accepted 37/42 on the blade, 42/57 at 0.5-2 cm, 29/50 at 2-5 cm, 7/22 above 5 cm.
+11 of 13 catches end the same way: the last detections are there and rejected, the predictor puts the ball 4-6 cm up (apexes
+estimated up to 7.8 cm for a 3 cm target) and declares it lost. A gate that rejects more as the ball moves faster points at
+the timing: the capture time is the kernel stamp - 25 ms, an estimate (camera_latency_direct.json), never measured; 30 ms
+wrong is 3 cm at 1 m/s. Next: `albert.measure_latency --supported --direct-camera` (wrist wiggle on the gantry, 6 s) for
+the real offset, then B10.
