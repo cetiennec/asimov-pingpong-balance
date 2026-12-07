@@ -610,3 +610,8 @@ waiting are the ball in the hand or away (camera video). One real miss: the ball
 73 % of the frames around it: the on-blade test wants red rubber around 35 % of the ball's ring (`min_red_ring`), and at the
 edge half of it is carpet. Also by design a catch starts only on a falling ball (dropped from a few cm), not on one put down
 and left: a resting ball needs the launch move (not built yet).
+
+**Higher apex with v2 (sim, direct camera, `--tilt-adapt 0.03`, 3 seeds x 60 s):** target 3 cm 43.2 / 52.7 / 44.8 s bouncing,
+16.7-19.1 bounces per catch on two seeds; target 5 cm (the top of v2's training range, 2.5-5 cm) 39.7 / 35.1 / 34.8 s, 2.9-5.8
+bounces per catch, more holding than bouncing (0.9-3.0 bounces/s). v2 is best near 3 cm; a medium bounce (8-15 cm: 9-12
+frames per flight against ~5 at 3 cm, more time for the arm per hit) needs a policy trained for it.
