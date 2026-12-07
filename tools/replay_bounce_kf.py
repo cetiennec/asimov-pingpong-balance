@@ -45,6 +45,9 @@ def main():
     p.add_argument("--set", nargs="*", default=[], help="BallKF3D parameters, e.g. restitution=0.8 gate=4.5")
     p.add_argument("--offset", type=float, default=None, help="shift every capture time by (this - the run's offset) s: "
                    "the run's t_capture already has its offset in; --offset is the change, e.g. 0.01 = 10 ms later")
+    p.add_argument("--tilt", type=float, nargs=2, default=(0.0, 0.0), metavar=("ABOUT_U", "ABOUT_W"),
+                   help="turn the arm model's blade by these angles (deg, about its own u and w axes) for the predictor: a flat "
+                   "error of the arm model, to find the one that fits the detections best")
     p.add_argument("--det-noise", type=float, nargs=2, default=(8.0, 1.2))
     p.add_argument("--quiet", action="store_true")
     a = p.parse_args()
@@ -57,6 +60,11 @@ def main():
         k, v = kv.split("="); params[k] = float(v)
     obs = BounceObsBuilder(Kinematics())
     obs.kf = BallKF3D(dt=DT, **params)
+    if any(a.tilt):  # the predictor sees the blade turned by the flat error (the camera geometry is unchanged)
+        from scipy.spatial.transform import Rotation
+        T = Rotation.from_rotvec(np.radians([a.tilt[0], a.tilt[1], 0.0])).as_matrix()  # in the blade's own axes
+        bf = obs.kin.blade_frame
+        obs.kin.blade_frame = lambda: (lambda c_R: (c_R[0], c_R[1] @ T))(bf())
     kin_cam = Kinematics()
     shift = a.offset or 0.0
 

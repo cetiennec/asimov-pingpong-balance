@@ -560,3 +560,18 @@ Replayed (open loop: the arm did what it did; a catch counts as kept if the pred
 `run_policy --kf3 restitution=0.75 gate=4.5 reset_after=5` sets these for a run (the training keeps KF3_PARAMS: the sim's
 ball has 0.87). Next on the gantry: B11 = B10 + that. Still to do: measure the paddle's restitution (drop test, open since
 11-30) and look at the early depth outliers in B10's camera video.
+
+## 2026-12-07: is there a paddle flat error? (logs B2, B9-B11)
+
+* **Balancing runs of 12-01** (BallKF's online flat-error states, logged as bias_u/w): (-0.3, +1.2), (-0.9, +1.7), (-0.5, +0.2),
+  (+0.9, -0.8) deg on the gantry, (-1.1, -1.35) free-standing: no common value.
+* **Rolling while waiting (B9-B11):** only 3 clean stretches (the ball is mostly in the hand): not enough.
+* **Bounces (B9-B11 replayed with the blade turned by a trial flat error, `replay_bounce_kf --tilt`, B11's --kf3):** the fit
+  is flat within +-3 deg (innovation rms 1.8-2.2 cm, accepted 80-88 %, catches kept 22-28 of 32); with no tilt, the accepted
+  detections' mean error is ~1 mm sideways. The predictor's blade is right within ~1 deg.
+* The user may have moved the paddle in its holder between runs: a fixed calibration would not hold anyway.
+
+So the steady drift of the ball to (u-, w+) in B8-B11 (mean -1.5, +1.8 cm in catches, the edge it leaves by) is tracked
+correctly by the predictor and comes from the policy not centring it: an offset between the tilt the policy believes it
+commands and the one it gets. Options: an online estimate of that offset (the slow mean of the ball's position, or BallKF-style
+bias states) fed back as a correction of the policy's blade-gravity input, a few seconds of balancing first to start it.
