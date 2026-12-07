@@ -464,3 +464,24 @@ jitter (500 it, 8.7M steps, 66.5 min on cpu-xl, best training score 0.425). Eval
 v4 is not better than v2 (within the spread of 6 seeds with no frames lost, worse with half lost), and v3 is worse than both:
 training on the faster camera did not help. On the robot with `--direct-camera --rust-detector`, keep `albert_bounce_v2`.
 v4's checkpoints stay in the training repo (`jobs/bounce-v4-ec9e82c/albert_bounce_v4.tgz`), not in outputs/.
+
+## 2026-12-06: the MPC's hit plan as policy inputs (`albert_bounce_v5`, HF Jobs, `jobs/bounce-v5plan-fade7bc`)
+
+Is the bounce a planning problem the policy struggles to solve? v5 = v4's recipe and seed exactly, plus four inputs computed
+from the observation's own ball inputs (`train.py --plan-obs`, `env.plan_features`: the bouncing MPC's hit plan, i.e. time to
+the next impact, the blade tilt and upward speed wanted at it). Initialised from v2 with those inputs at zero weight. Training:
+best score 0.428 (v4 0.425), same curve. Same eval as v4's (31 fps, 78 ms, 5 ms jitter, 6 seeds x 60 s, 3 cm):
+
+| policy | in-air frames lost | kept per drop | bouncing of 60 s | est mm |
+|---|---|---|---|---|
+| v2 | 0 | 3.7 s | 41.5 s (31.8-50.9) | 6.8 |
+| v2 | half | 8.9 s | 47.3 s (30.7-54.4) | 5.9 |
+| v4 | 0 | 3.2 s | 40.1 s (33.3-48.8) | 7.1 |
+| v4 | half | 3.0 s | 38.4 s (23.9-47.4) | 7.9 |
+| v5 (plan) | 0 | 3.4 s | 40.4 s (34.4-45.9) | 6.5 |
+| v5 (plan) | half | 3.1 s | 38.2 s (33.5-44.4) | 7.8 |
+
+The plan changes nothing: v5 = v4 within the spread. The policy already gets the plan from its inputs; what limits it is the
+ball estimate (bouncing time follows the estimate's error) and the arm, not the planning. The rows with half the frames lost
+are not repeatable run to run (v2 46.6 -> 47.3 s, v4 31.0 -> 38.4 s against the 2026-12-04 eval; the dropped frames are random
+and not seeded), so the v4 vs v2 gap there is mostly noise; the rows with none lost repeat exactly. Keep `albert_bounce_v2`.
