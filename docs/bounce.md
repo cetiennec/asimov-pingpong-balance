@@ -532,3 +532,31 @@ same way: two detections accepted, then two rejected, then lost. The frame log's
 plane (balancing's measurement), not the 3D detection, so it cannot be compared with the predictor's 3D ball for a ball in
 the air; the next step is offline: replay B10's 3D detections through BallKF3D with the logged blade poses and look at the
 rejected innovations (which axis, before or after an impact, the depth from the radius) and the gate.
+
+## 2026-12-07: why B9/B10's catches end (offline replay, `tools/replay_bounce_kf.py`)
+
+The replay feeds a run's 3D detections (`_frames.csv`) and blade poses (`.jsonl` joint states at each control tick) through
+BallKF3D as run_policy does, and applies run_policy's loss test after each measurement. On B10 it reproduces the run
+exactly: every accept / reject decision, and every catch's end at the same moment.
+
+**13 of B10's 14 catches (and 11 of B9's 13) end on the predictor's own reset:** three detections in a row outside its gate
+(3.5 sd) reset it, and run_policy takes the empty predictor for a lost ball. The ball was still in view and on the paddle.
+Two causes of the rejections:
+* **The real paddle returns the ball lower than the predictor's restitution 0.87 (the sim's):** after a hit the detections are
+  1.5-3 cm below the predicted ball, which is still rising to 3-7 cm. The accepted detections' bias along the normal
+  goes -0.6 cm (e = 0.87), -0.4 (0.75), -0.2 (0.65).
+* **Depth outliers early in a catch** (catches 3-5 of B10, 0.1-0.4 s): the detection is 6-10 cm nearer the camera along the
+  ray than predicted (sd ~1 cm), the hand probably still near the ball.
+
+Replayed (open loop: the arm did what it did; a catch counts as kept if the predictor is still on at the run's end):
+
+| predictor | B10 accepted | B10 resets in catches | B10 catches kept | B9 accepted | B9 catches kept |
+|---|---|---|---|---|---|
+| as run (e 0.87, gate 3.5, reset after 3) | 78 % | 13 | 0 / 14 | 66 % | 1 / 13 |
+| e 0.75, gate 4.5 | 87 % | 4 | 9 / 14 | 88 % | 11 / 13 |
+| reset after 5 | 77 % | 1 | 13 / 14 | 73 % | 12 / 13 |
+| e 0.75, gate 4.5, reset after 5 | 87 % | 0 | 12 / 14 | 92 % | 12 / 13 |
+
+`run_policy --kf3 restitution=0.75 gate=4.5 reset_after=5` sets these for a run (the training keeps KF3_PARAMS: the sim's
+ball has 0.87). Next on the gantry: B11 = B10 + that. Still to do: measure the paddle's restitution (drop test, open since
+11-30) and look at the early depth outliers in B10's camera video.

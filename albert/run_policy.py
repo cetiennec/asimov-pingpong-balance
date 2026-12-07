@@ -104,6 +104,10 @@ def main():
                         "camera calibration's few-mm bias (varying with the arm's pose) no longer gets good frames gated out "
                         "(sim, whole pipeline, 3 cm target: 2.6 px 1.4-2.1 s per drop, 4 px 2.3 s, 6 px 11 s, 8-10 px the whole "
                         "90 s session)")
+    p.add_argument("--kf3", nargs="*", default=[], metavar="NAME=VALUE",
+                   help="bounce mode: the 3D ball predictor's parameters (asimov_pp.estimator.KF3_PARAMS) changed for this run, e.g. "
+                   "restitution=0.75 gate=4.5 reset_after=5 (from replaying B9/B10 with tools/replay_bounce_kf.py: the real paddle "
+                   "returns the ball lower than the sim's 0.87; a reset after 3 rejected frames ended 13 of B10's 14 catches)")
     p.add_argument("--bounce", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="bounce the ball instead of balancing it: target apex above the blade drawn in [LO, HI] m per catch "
                         "(start small: 0.025 0.03). Gantry only (--gantry) on Albert")
@@ -221,7 +225,10 @@ def main():
     else:
         policy = load_policy(a.ckpt)
     if a.bounce:
-        obs_b = BounceObsBuilder(kin, target=a.bounce[0], plan=uses_plan_obs(a.ckpt))
+        obs_b = BounceObsBuilder(kin, target=a.bounce[0], plan=uses_plan_obs(a.ckpt),
+                                 kf_params={k: float(v) for k, v in (kv.split("=") for kv in a.kf3)})
+        if a.kf3:
+            print(f"ball predictor: {' '.join(a.kf3)}")
         print(f"BOUNCE mode: {a.ckpt}, target apex {100 * a.bounce[0]:.1f}-{100 * a.bounce[1]:.1f} cm")
     else:
         paddle_acc = a.controller == "mpc" or uses_paddle_acc(a.ckpt)  # the predictor the controller was made with

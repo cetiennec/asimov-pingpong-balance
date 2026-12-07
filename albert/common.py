@@ -189,11 +189,11 @@ class BounceObsBuilder(ObsBuilder):
     from the arm model. ball() gives (u, w, vu, vw) on the blade like ObsBuilder (for the logs and the loss test);
     height() the ball's height above the blade and its normal speed relative to it."""
 
-    def __init__(self, kin: Kinematics, target=0.03, plan=False):
+    def __init__(self, kin: Kinematics, target=0.03, plan=False, kf_params=None):
         super().__init__(kin)
         self.plan = plan  # the policy also gets the MPC's hit plan (trained with --plan-obs: asimov_pp.env.plan_features)
         from asimov_pp.estimator import KF3_PARAMS, BallKF3D
-        self.kf = BallKF3D(dt=DT, **KF3_PARAMS)
+        self.kf = BallKF3D(dt=DT, **{**KF3_PARAMS, **(kf_params or {})})  # run_policy --kf3 overrides (Albert's real paddle)
         self.target = target
         self._blade = None
 
