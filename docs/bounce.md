@@ -620,5 +620,5 @@ frames per flight against ~5 at 3 cm, more time for the arm per hit) needs a pol
 
 18 catches, 1.34 s per catch (median 1.08), 24.0 s bouncing of 90 = 16.0 s per minute (B12 10.6, B13 13.6), 8.1 apexes per
 catch, best 3.1 s / 22 and 3.5 s / 18. With room to grow, the correction pulls the ball back towards the centre as it learns:
-catches 1-9 sat at (-2.4, +2.3) cm on average, 0.82 s and 4.6 apexes each; catches 10-18 at (-0.4, +1.0) cm, 1.87 s and
+catches 1-9 sat at (-2.3, +2.5) cm on average (unweighted mean of the catches), 0.82 s and 4.6 apexes each; catches 10-18 at (-0.4, +1.0) cm, 1.87 s and
 11.6 apexes. (The correction's value is printed by the run, not logged: add it to the log.)
