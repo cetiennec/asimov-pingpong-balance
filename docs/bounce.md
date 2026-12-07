@@ -514,3 +514,21 @@ estimated up to 7.8 cm for a 3 cm target) and declares it lost. A gate that reje
 the timing: the capture time is the kernel stamp - 25 ms, an estimate (camera_latency_direct.json), never measured; 30 ms
 wrong is 3 cm at 1 m/s. Next: `albert.measure_latency --supported --direct-camera` (wrist wiggle on the gantry, 6 s) for
 the real offset, then B10.
+
+## 2026-12-07: direct camera offset measured, B10
+
+`albert.measure_latency --supported --direct-camera` (wrist wiggle, 113 frames, correlation 0.92): **-15 ms**, i.e. the
+image matches the joint reading stamped 15 ms *after* the frame's kernel stamp (the joint readings arrive late; what counts is
+the camera against those readings, which also give the predictor the blade). The 25 ms estimate was 40 ms off (4 cm at
+1 m/s). B10 = B9 with it:
+
+| Run | Catches | Per catch | Bouncing of 60 s | Apex (target 3 cm) | Accepted: all / 0.5-2 cm / 2-5 cm / > 5 cm |
+|---|---|---|---|---|---|
+| B9 (+25 ms) | 13 | 0.5 s, 1.8 bounces | 6.3 s | 3.4 +- 2.0 cm | 67 % / 74 % / 58 % / 7 of 22 |
+| B10 (-15 ms) | 14 | 0.6 s, 2.8 bounces | 8.4 s | 2.8 +- 1.5 cm | 78 % / 84 % / 69 % / 2 of 10 |
+
+Better (apexes near the target for the first time), still short of B8's 5.4 bounces per catch. 12 of 14 catches end the
+same way: two detections accepted, then two rejected, then lost. The frame log's det_u/w is the camera ray met with the blade
+plane (balancing's measurement), not the 3D detection, so it cannot be compared with the predictor's 3D ball for a ball in
+the air; the next step is offline: replay B10's 3D detections through BallKF3D with the logged blade poses and look at the
+rejected innovations (which axis, before or after an impact, the depth from the radius) and the gate.
