@@ -104,6 +104,11 @@ def main():
                         "camera calibration's few-mm bias (varying with the arm's pose) no longer gets good frames gated out "
                         "(sim, whole pipeline, 3 cm target: 2.6 px 1.4-2.1 s per drop, 4 px 2.3 s, 6 px 11 s, 8-10 px the whole "
                         "90 s session)")
+    p.add_argument("--tilt-adapt", type=float, default=0.0, metavar="GAIN",
+                   help="bounce mode: learn the paddle's flat error online from where the ball sits while bouncing (the slow mean of "
+                   "the predictor's ball, unit g per s per blade radius) and add it to the policy's blade gravity, so the policy tilts "
+                   "against it. Kept across catches. 0: off. 0.03 tried in sim (docs/bounce.md)")
+    p.add_argument("--tilt-adapt-max", type=float, default=0.06, help="--tilt-adapt: bound of the correction (unit g; 0.06 = 3.4 deg)")
     p.add_argument("--kf3", nargs="*", default=[], metavar="NAME=VALUE",
                    help="bounce mode: the 3D ball predictor's parameters (asimov_pp.estimator.KF3_PARAMS) changed for this run, e.g. "
                    "restitution=0.75 gate=4.5 reset_after=5 (from replaying B9/B10 with tools/replay_bounce_kf.py: the real paddle "
@@ -752,11 +757,16 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         if rested:
                             print(f"  ball at rest after {t - t_start_bal:.1f} s: WAIT, drop it onto the paddle again")
                         else:
-                            print(f"  ball lost after {t - t_start_bal:.1f} s: WAIT (arm glides back to home), put the ball back")
+                            print(f"  ball lost after {t - t_start_bal:.1f} s: WAIT (arm glides back to home), put the ball back"
+                                  + (f" (tilt correction u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg)"
+                                     if a.bounce and a.tilt_adapt else ""))
                         mode, recent, t_rearm = "wait", [], t + 0.5
                         if a.bounce:  # the predictor starts again from the next drop
                             obs_b.reset(); n_track, rest_wait, rest_run = 0, 0, 0
                     else:
+                        if a.bounce and a.tilt_adapt and x is not None:  # the ball's steady offset from the centre = the flat error
+                            obs_b.g_corr = np.clip(obs_b.g_corr + a.tilt_adapt * PERIOD * np.asarray(x[:2]) / BLADE_R,
+                                                   -a.tilt_adapt_max, a.tilt_adapt_max)
                         obs = obs_b.build(q_arm, qd_arm, st.gravity, st.gyro)
                         act = np.clip(policy(obs), -1, 1)
                         if a.action_filter:  # what the arm gets is what the policy sees as its last action

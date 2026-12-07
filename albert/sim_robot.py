@@ -31,6 +31,9 @@ CAM_FPS, CAM_LATENCY_S = 22.0, 0.105  # as measured on Albert (measure_latency.p
 CAM_FPS = float(__import__("os").environ.get("SIM_CAM_FPS", CAM_FPS))
 # SIM_CAM_JITTER (s): each frame's delay varies around the latency (normal, this sd, clipped at 2 sd, frames kept in order),
 # while run_policy still assumes one fixed latency: the predictor gets capture times off by that much
+# an arm encoder zero offset (MJCF order, rad; reported = true + offset, commands followed in the reported angles): the arm model's
+# flat error, as Albert's zero offsets drifting (8-10 deg by 12-01) or the paddle turned in its holder. e.g. "0 0 -0.0225 0 0.02"
+ARM_OFFSET = np.array([float(v) for v in __import__("os").environ.get("SIM_ARM_OFFSET", "0 0 0 0 0").split()])
 CAM_JITTER = float(__import__("os").environ.get("SIM_CAM_JITTER", 0.0))
 TRUE_CAM_POS = np.array([0.099, 0.004, 0.048])  # in neck_pitch_link, on the face
 TRUE_CAM_PITCH_DOWN = np.deg2rad(15.0)         # extra downward tilt of the camera in the head
@@ -137,7 +140,7 @@ class SimAlbert:
     def get_state(self):
         e, d = self.env, self.env.d
         q_fw = self.target_fw.copy()
-        q_fw[ARM_IDX] = mjcf_to_fw(d.qpos[e.q_adr])
+        q_fw[ARM_IDX] = mjcf_to_fw(d.qpos[e.q_adr] + ARM_OFFSET)
         v_fw = np.zeros(25); v_fw[ARM_IDX] = d.qvel[e.v_adr] * ARM_SIGN
         quat = d.qpos[3:7].copy()
         R = d.xmat[1].reshape(3, 3)
@@ -159,7 +162,7 @@ class SimAlbert:
         self.target_fw = np.asarray(positions, float)
         self._cmd_queue.append(self.target_fw.copy())
         applied = self._cmd_queue.pop(0) if len(self._cmd_queue) > self.cmd_delay_steps else self._cmd_queue[0]
-        e.d.ctrl[e.act_ids] = fw_to_mjcf(applied[ARM_IDX])
+        e.d.ctrl[e.act_ids] = fw_to_mjcf(applied[ARM_IDX]) - ARM_OFFSET
         e._set_base(0)
         if self.bounce:  # air drag, as in the env's step()
             vb = e.d.qvel[e.ball_v:e.ball_v + 3]

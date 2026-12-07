@@ -575,3 +575,25 @@ So the steady drift of the ball to (u-, w+) in B8-B11 (mean -1.5, +1.8 cm in cat
 correctly by the predictor and comes from the policy not centring it: an offset between the tilt the policy believes it
 commands and the one it gets. Options: an online estimate of that offset (the slow mean of the ball's position, or BallKF-style
 bias states) fed back as a correction of the policy's blade-gravity input, a few seconds of balancing first to start it.
+
+## 2026-12-07: B12, and an online flat-error correction (`run_policy --tilt-adapt`)
+
+**B12** (= B11, 90 s, paddle untouched): 12 catches, 0.88 s per catch (median 0.91), 5.9 apexes per catch (max 16), 10.6 s
+bouncing: the most on Albert so far (B10 0.58 s / 4.4; B11's 1.22 s was 5 catches). The ball sat to (u-, w+) in 10 of 12
+catches, (-1.6, +2.1) cm on average, steady through the session; 6 catches ended off that edge, 3 on a predictor reset.
+
+**`--tilt-adapt GAIN`:** while bouncing, the policy's in-plane blade gravity gets a correction that integrates the predictor's
+ball position (GAIN unit g per s per blade radius, bounded by `--tilt-adapt-max`, 0.06 g = 3.4 deg), kept across catches: a
+steady offset of the ball becomes the tilt the policy then leans against. `SIM_ARM_OFFSET` (sim_robot) gives the sim arm an
+encoder zero offset; "0 0 -0.0225 0 0.02" tilts the blade ~1.15 deg per axis towards u-, w+ like Albert's drift.
+Sim, direct camera (31 fps, 78 ms, 5 ms jitter), 3 seeds x 60 s:
+
+| setup | bouncing of 60 s (seeds 3, 4, 5) | mean | bounces per catch | correction learnt (u, w) |
+|---|---|---|---|---|
+| no offset, no correction | 24.2, 41.2, 38.8 s | 34.7 s | 4.2, 2.2, 6.6 | - |
+| 1.15 deg offset, no correction | 19.0, 21.4, 16.8 s | 19.1 s | 3.1, 3.9, 3.4 | - |
+| offset + `--tilt-adapt 0.03` | 41.0, 42.8, 46.8 s | 43.5 s | 20.9, 38.2, 32.6 | (-1.3..-2.0, +0.9..+1.7) deg |
+| no offset + `--tilt-adapt 0.03` | 43.2, 52.7, 44.8 s | 46.9 s | 19.1, 16.7, 3.4 | (-1.0..+0.2, +0.5..+2.2) deg |
+
+A 1.15 deg flat error costs 45 % of the bouncing; the correction recovers all of it and more: even with no offset it finds
+0.5-2 deg (the policy's own centring bias in the sim) and bounces longer. Next: B13 = B12 + `--tilt-adapt 0.03`.

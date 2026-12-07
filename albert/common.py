@@ -194,6 +194,7 @@ class BounceObsBuilder(ObsBuilder):
         self.plan = plan  # the policy also gets the MPC's hit plan (trained with --plan-obs: asimov_pp.env.plan_features)
         from asimov_pp.estimator import KF3_PARAMS, BallKF3D
         self.kf = BallKF3D(dt=DT, **{**KF3_PARAMS, **(kf_params or {})})  # run_policy --kf3 overrides (Albert's real paddle)
+        self.g_corr = np.zeros(2)  # run_policy --tilt-adapt: added to the policy's in-plane blade gravity (unit g)
         self.target = target
         self._blade = None
 
@@ -240,6 +241,7 @@ class BounceObsBuilder(ObsBuilder):
             ball = np.array([rel[0] / BLADE_R, rel[1] / BLADE_R, vrel[0] / 0.5, vrel[1] / 0.5])
             extra = np.array([(rel[2] - BALL_R - BLADE_HT) / 0.1, vrel[2] / 2.0, self.target / 0.1])
         acc = -np.asarray(gravity_body, np.float64)
+        g_blade = g_blade + np.r_[self.g_corr, 0.0]
         if self.plan:
             from asimov_pp.env import plan_features
             extra = np.r_[extra, plan_features(ball, extra)]

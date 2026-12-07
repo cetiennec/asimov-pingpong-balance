@@ -129,7 +129,7 @@ def main():
     print(f"{a.run}: {len(rows)} detections in catches, replay accepts {acc.sum()} ({100 * acc.mean():.0f} %), the run accepted "
           f"{log.sum()}; replay = run on {np.mean(acc == log) * 100:.0f} %; resets {resets}, accepted innovation rms "
           f"{100 * np.sqrt(np.mean([np.sum(r['y_blade'] ** 2) for r in rows if r['acc']])):.1f} cm; catches the loss test ends "
-          f"before the run did: {sum(1 for c, (t0_, t1_) in span.items() if isinstance(span[c], tuple) and c in lost and lost[c][0] < t1_ - 0.06)}"
+          f"before the run did: {sum(1 for c, v in span.items() if isinstance(v, tuple) and c in lost and lost[c][0] < v[1] - 0.06)}"
           f"/{sum(isinstance(v, tuple) for v in span.values())}"
           + "\n  loss test vs the run's catch end (s from the catch start: run / replay, - = never in the catch): " + " ".join(
               f"{t1_ - t0_:.2f}/{(lost[c][0] - t0_) if c in lost else float('nan'):.2f}{'' if c not in lost else ' ' + lost[c][1].split()[0]}" for c, v in span.items() if isinstance(v, tuple)
