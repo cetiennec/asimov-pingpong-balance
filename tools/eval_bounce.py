@@ -38,6 +38,10 @@ CAMERAS = {"albert": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16)), "albert22
            "ideal": dict(camera_obs=False),
            # B15/B16 on the direct camera: 30 fps, ~45 ms; a third of the frames in a catch undetected, a quarter of the rest
            # rejected as outliers (per episode: uniform up to twice these)
+           # a faster camera (same detector noise, outliers and drops as fast; gaps scaled to the same rate per second)
+           "cam60": dict(cam_fps=(60, 60), cam_latency=(0.03, 0.045), cam_drops=0.04),
+           # a 120 fps global-shutter camera: no motion blur, so the precise detector's noise
+           "gs120": dict(cam_fps=(120, 120), cam_latency=(0.02, 0.03), cam_noise_px=(1.3, 0.4), cam_drops=0.02),
            "measured": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_drops=0.5, cam_outliers=0.5)}
 
 
@@ -62,7 +66,11 @@ def episode(args):
         pol = BounceMPC(HOME_Q, target, ckpt[5:] if ckpt.startswith("bmpc:") else None)
     else:
         pol = load_policy(ckpt)
-    e = BalanceEnv(Task(max_steps=int(seconds / 0.02)), seed=20_000 + seed, **env_kwargs(target, grav, camera=camera))
+    kw = env_kwargs(target, grav, camera=camera)
+    if not ckpt.startswith(("rhythm", "bmpc")):  # the inputs the policy was trained with
+        from albert.common import uses_plan_obs, uses_unc_obs
+        kw.update(plan_obs=uses_plan_obs(ckpt), unc_obs=uses_unc_obs(ckpt))
+    e = BalanceEnv(Task(max_steps=int(seconds / 0.02)), seed=20_000 + seed, **kw)
     o = e.reset(); dist, qd, vb, lost, seen = [], [], [], 0, 0
     n_cam = [0, 0]
     orig = e._cam_detect

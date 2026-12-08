@@ -189,8 +189,9 @@ class BounceObsBuilder(ObsBuilder):
     from the arm model. ball() gives (u, w, vu, vw) on the blade like ObsBuilder (for the logs and the loss test);
     height() the ball's height above the blade and its normal speed relative to it."""
 
-    def __init__(self, kin: Kinematics, target=0.03, plan=False, kf_params=None):
+    def __init__(self, kin: Kinematics, target=0.03, plan=False, kf_params=None, unc=False):
         super().__init__(kin)
+        self.unc = unc  # the policy also gets the predictor's confidence (trained with --unc-obs: BallKF3D.confidence)
         self.plan = plan  # the policy also gets the MPC's hit plan (trained with --plan-obs: asimov_pp.env.plan_features)
         from asimov_pp.estimator import KF3_PARAMS, BallKF3D
         self.kf = BallKF3D(dt=DT, **{**KF3_PARAMS, **(kf_params or {})})  # run_policy --kf3 overrides (Albert's real paddle)
@@ -245,6 +246,8 @@ class BounceObsBuilder(ObsBuilder):
         if self.plan:
             from asimov_pp.env import plan_features
             extra = np.r_[extra, plan_features(ball, extra)]
+        if self.unc:
+            extra = np.r_[extra, self.kf.confidence()]
         return np.concatenate([ball, g_blade, np.asarray(gyro) * 0.25, acc, (np.asarray(q_arm) - HOME) / 0.3,
                                np.asarray(qd_arm) * 0.1, np.zeros(2), extra, self.hist.ravel()]).astype(np.float32)
 
@@ -254,6 +257,14 @@ def uses_paddle_acc(ckpt):
     the args.json next to the checkpoint; False for older policies, or a checkpoint without it."""
     try:
         return bool(json.loads((Path(ckpt).parent / "args.json").read_text()).get("kf_paddle_acc", False))
+    except (OSError, ValueError):
+        return False
+
+
+def uses_unc_obs(ckpt):
+    """Was this bounce policy trained with the predictor's confidence as inputs (train.py --unc-obs)? From args.json."""
+    try:
+        return bool(json.loads((Path(ckpt).parent / "args.json").read_text()).get("unc_obs", False))
     except (OSError, ValueError):
         return False
 

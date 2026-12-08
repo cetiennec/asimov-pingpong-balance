@@ -50,7 +50,7 @@ from albert.ball_camera import CameraModel, air_roi, ball_3d, ball_on_blade_cov,
 from albert.common import TAUGHT_GRAVITY, TiltGuard, lean_deg, level_dq, look_at  # noqa: F401
 from albert.common import (graceful_signals, CENTRED_STANCE, STALL_S, allow_link_hiccups, state_age, unique_log, to_balance, take_joints, hand_back, BalanceOnExit, safe_pose, FLAT_HOME_FW, HOME, TiltGuard, ACTION_SCALE, ARM_IDX, ARM_SIGN, CAMERA_LATENCY_S, KD, KP, NECK_PITCH, NECK_PITCH_IDX, NECK_YAW, NECK_YAW_IDX,
                            PERIOD, WAIST_IDX, BounceObsBuilder, Kinematics, ObsBuilder, fw_to_mjcf, load_calibration, mjcf_to_fw,
-                           uses_paddle_acc, uses_plan_obs)
+                           uses_paddle_acc, uses_plan_obs, uses_unc_obs)
 from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
@@ -257,7 +257,7 @@ def main():
     else:
         policy = load_policy(a.ckpt)
     if a.bounce:
-        obs_b = BounceObsBuilder(kin, target=a.bounce[0], plan=uses_plan_obs(a.ckpt),
+        obs_b = BounceObsBuilder(kin, target=a.bounce[0], plan=uses_plan_obs(a.ckpt), unc=uses_unc_obs(a.ckpt),
                                  kf_params={k: float(v) for k, v in (kv.split("=") for kv in a.kf3)})
         if a.kf3:
             print(f"ball predictor: {' '.join(a.kf3)}")

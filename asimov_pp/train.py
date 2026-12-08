@@ -64,6 +64,7 @@ def main():
                    "several: one per episode")
     p.add_argument("--kf-paddle-acc", action="store_true", help="--estimator kf: the predictor also gets the blade's in-plane "
                    "acceleration from the arm's forward kinematics (KF_PARAMS_ACC); saved in args.json, run_policy follows it")
+    p.add_argument("--unc-obs", action="store_true", help="bounce: the policy also gets the 3D predictor's confidence (env.UNC_DIM: time since the last accepted detection, position sd), after the hit plan if any")
     p.add_argument("--plan-obs", action="store_true", help="bounce: the policy also gets the bouncing MPC's hit plan (env.plan_features, "
                    "4 inputs after the bounce ones); saved in args.json, run_policy follows it")
     p.add_argument("--cam-outliers", type=float, default=0.0, help="up to this share of camera detections 1-3 cm off")
@@ -89,7 +90,7 @@ def main():
                         home_q=a.home_q, stand_gravity=a.stand_gravity, ball_start=a.ball_start,
                         estimator=a.estimator, act_latency=a.act_latency, arm_dyn=a.arm_dyn,
                         cam_outliers=a.cam_outliers, cam_drops=a.cam_drops, cam_air_miss=a.cam_air_miss, cam_lat_jitter=a.cam_lat_jitter, kf_noise_px=a.kf_noise_px, tilt_bias=a.tilt_bias,
-                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc, plan_obs=a.plan_obs)
+                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc, plan_obs=a.plan_obs, unc_obs=a.unc_obs)
     N, T = env.n_envs, a.steps
     ac = ActorCritic(env.obs_dim, env.act_dim, critic_dim=env.full_dim)
     if a.init:

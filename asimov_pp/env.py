@@ -60,6 +60,7 @@ BOUNCE_EXTRA = 3
 BOUNCE_OBS_DIM = OBS_DIM + BOUNCE_EXTRA
 PRIV_DIM = 15
 PLAN_DIM = 4
+UNC_DIM = 2  # unc_obs: the predictor's confidence (BallKF3D.confidence): time since the last accepted detection, position sd
 
 
 def plan_features(ball, extra, e=0.87, k_t=0.88, kappa=0.6, n_max=0.25):
@@ -203,7 +204,7 @@ class BalanceEnv:
                  ball_start=(0.02, 0.03), estimator: str = "fd", act_latency=None,
                  seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0, cam_lat_jitter: float = 0.0,
                  tilt_bias: float = 0.0, stand_gravity2=None, bounce=None, p_rest: float = 0.3, privileged: bool = False,
-                 cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False, plan_obs: bool = False,
+                 cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False, plan_obs: bool = False, unc_obs: bool = False,
                  model: mujoco.MjModel | None = None):
         self.task = STAGES[task] if isinstance(task, str) else task
         self.domain_rand, self.ball_noise, self.max_latency, self.home_penalty = domain_rand, ball_noise, max_latency, home_penalty
@@ -231,6 +232,7 @@ class BalanceEnv:
         # The MPC (albert/mpc.py) moves the blade sideways and needs it.
         self.kf_paddle_acc = kf_paddle_acc
         self.plan_obs = plan_obs and bounce is not None  # bounce: + the MPC's hit plan (plan_features)
+        self.unc_obs = unc_obs and bounce is not None  # bounce: + the predictor's confidence (UNC_DIM, after the plan)
         self._pc_hist = []
         self.rest_ends = True  # bounce stage: a ball at rest for 0.5 s ends the episode (evaluation may switch it off)
         if self.bounce is not None and camera_obs:
@@ -307,7 +309,7 @@ class BalanceEnv:
         self._arm_dyns = [dict(kp=np.array(d["kp_scale"]), kd=np.array(d["kd_scale"]), fric=np.array(d["friction"])) for d in dyns]
         self.arm_dyn = self._arm_dyns[0] if self._arm_dyns else None
         self._apply_arm(1.0, 1.0, 1.0, 1.0)
-        self.obs_dim, self.act_dim = (OBS_DIM if self.bounce is None else BOUNCE_OBS_DIM + PLAN_DIM * self.plan_obs), 5
+        self.obs_dim, self.act_dim = (OBS_DIM if self.bounce is None else BOUNCE_OBS_DIM + PLAN_DIM * self.plan_obs + UNC_DIM * self.unc_obs), 5
         self.target, self._extra, self._drag = 0.0, np.zeros(BOUNCE_EXTRA), K_DRAG
         self.torso_id = m.body("waist_yaw_link").id
         self._fd = FdVel()
@@ -775,6 +777,8 @@ class BalanceEnv:
             g_blade = g_blade + self.rng.normal(0, 0.015, 3)
         gyro, acc = self._imu(self.t)
         extra = () if self.bounce is None else (self._extra,) + ((plan_features(self._ball_obs, self._extra),) if self.plan_obs else ())
+        if self.unc_obs:  # the true state (no camera) counts as a fresh, exact detection
+            extra = extra + ((self.kf.confidence() if self.camera_obs and self.estimator == "kf3" else np.zeros(UNC_DIM)),)
         return np.concatenate([
             self._ball_obs, g_blade, gyro * 0.25, acc / G,
             (d.qpos[self.q_adr] - self.home_q) / 0.3, d.qvel[self.v_adr] * 0.1, self._clock[self.t], *extra, self._hist.ravel(),

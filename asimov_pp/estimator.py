@@ -251,6 +251,7 @@ class BallKF3D:
         self.n_rejected = 0
         self.contact = False   # last prediction ended on the blade
         self.n_impacts = 0     # predicted impacts (for logging)
+        self.t_acc = None      # capture time of the last accepted detection
 
     # --- model ---
     def _predict(self, x, P, blade, dt):
@@ -329,6 +330,7 @@ class BallKF3D:
         self.x, self.P = self._init(z, Rz, v)
         self.hist.clear(); self.hist.append((t_cap, self.x.copy(), self.P.copy(), None, self.dt))
         self.t, self.pending, self.n_rejected = t_cap, None, 0
+        self.t_acc = t_cap
 
     def measure(self, t_cap, z, Rz):
         """A camera detection: ball centre z (3, world, m) captured at t_cap, covariance Rz (3x3). True if accepted."""
@@ -386,7 +388,16 @@ class BallKF3D:
                 new.append((t_i, x.copy(), P.copy(), blade, dt_i))
         self.hist = deque(new, maxlen=self.n_hist)
         self.x, self.P, self.contact = x, P, contact
+        self.t_acc = t_cap if self.t_acc is None else max(self.t_acc, t_cap)
         return True
+
+    def confidence(self):
+        """How much the predictor's ball is worth, as policy inputs (train.py --unc-obs): (time since the last accepted
+        detection's capture / 0.5 s, position sd / 3 cm), each clipped to [0, 2]; (2, 2) with no ball."""
+        if self.x is None or self.t is None or self.t_acc is None:
+            return np.array([2.0, 2.0])
+        sd = float(np.sqrt(max(np.trace(self.P[:3, :3]), 0.0) / 3))
+        return np.clip([(self.t - self.t_acc) / 0.5, sd / 0.03], 0.0, 2.0)
 
     def state(self):
         """(x, y, z, vx, vy, vz) now (world), or None before the first detection."""
