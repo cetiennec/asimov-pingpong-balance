@@ -641,3 +641,9 @@ HF job 6b16847ddccc34da945cd495, 800 iterations from v2, 13.9 M steps. Eval: 6 r
 | v6 | 13 cm | 16.3 s | 0.8 s | 8.1 cm |
 
 v6 is worse than v2: it holds the ball half as long and never reaches its target apex (8 cm whatever the target). Medium bounces are not easier for this setup. v2 at 3 cm stays the robot policy; v6 is not synced to Albert.
+
+## B15: the correction saved between runs, first run from zero
+
+Same as B14 (`--tilt-adapt 0.03 --tilt-adapt-max 0.1`), started from zero. 26 catches, 27.6 s bouncing in 90 s (18.4 s per minute; B14 16.0), 5.5 bounces per catch, apex 3.3 ± 1.7 cm.
+
+The correction grew steadily and never settled: (−0.6, +1.4)° at 22 s, (−1.9, +2.9)° at 45 s, (−4.6, +3.8)° at 68 s, (−5.0, +5.0)° at the end. It touched the 0.1 g bound (5.7°) 4 % of the time. Catches got longer as it grew: the first half of the run bounced 9.3 s, the second 18.2 s, and the last three catches (correction about 5°) lasted 3.0, 2.3 and 2.2 s with 15–20 bounces each. Saved (−5.0, +5.0)° for B16.
