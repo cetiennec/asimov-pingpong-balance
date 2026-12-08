@@ -35,7 +35,10 @@ CAMERAS = {"albert": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16)), "albert22
            "flat": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16), tilt_bias=0.0),
            "clean": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_noise_px=(1.3, 0.4), tilt_bias=0.0, cam_outliers=0.0,
                          cam_drops=0.0),
-           "ideal": dict(camera_obs=False)}
+           "ideal": dict(camera_obs=False),
+           # B15/B16 on the direct camera: 30 fps, ~45 ms; a third of the frames in a catch undetected, a quarter of the rest
+           # rejected as outliers (per episode: uniform up to twice these)
+           "measured": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_drops=0.5, cam_outliers=0.5)}
 
 
 def env_kwargs(target, grav, realistic=True, camera="albert"):
@@ -51,7 +54,10 @@ def episode(args):
     import mujoco
     from asimov_pp.env import BalanceEnv, Task
     from asimov_pp.ppo import load_policy
-    if ckpt.startswith("bmpc"):  # the bouncing MPC (albert/bounce_mpc.py), 'bmpc' or 'bmpc:key=value,...'
+    if ckpt.startswith("rhythm"):  # rhythmic bouncing on its own clock (albert/rhythm_bounce.py), 'rhythm' or 'rhythm:k=v,...'
+        from albert.rhythm_bounce import RhythmBounce
+        pol = RhythmBounce(HOME_Q, target, ckpt[7:] if ckpt.startswith("rhythm:") else None)
+    elif ckpt.startswith("bmpc"):  # the bouncing MPC (albert/bounce_mpc.py), 'bmpc' or 'bmpc:key=value,...'
         from albert.bounce_mpc import BounceMPC
         pol = BounceMPC(HOME_Q, target, ckpt[5:] if ckpt.startswith("bmpc:") else None)
     else:

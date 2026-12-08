@@ -653,3 +653,36 @@ The correction grew steadily and never settled: (−0.6, +1.4)° at 22 s, (−1.
 Started from B15's (−5.0, +5.0)°. 28 catches, 26.4 s bouncing in 90 s (17.6 s per minute, B15 18.4), 0.9 s and 4.6 bounces per catch. The correction kept drifting, to (−7.7, +6.8)° at most and (−6.5, +6.5)° at the end, without longer catches: it is no longer the limit.
 
 Why catches end (replay of the loss test, B15 / B16): off the blade 7 / 9, predictor reset 11 / 8, ball unseen for 0.5 s 9 / 12. Perception in catches: 32 / 36 % of frames have no detection, and the predictor rejects 25 % of the rest (rejected detections sit about 4 cm nearer the camera along the ray and 2 cm higher than predicted). About half the frames during a catch are usable, i.e. 2–3 per 0.16 s bounce at 3 cm.
+
+## 2026-12-08: step back. Is it the controller or the perception? (sim, `tools/eval_bounce.py`, 18 x 20 s, gantry)
+
+**Rhythmic bouncing (`albert/rhythm_bounce.py`, `eval_bounce rhythm`).** The paddle strokes up and down on its own clock at
+the target apex's bounce frequency, meeting the ball on the decelerating upstroke so the bounce height corrects itself, with
+the camera used only to start the clock and to tilt the ball back to the centre (the bouncing MPC's tracking and IK). Even
+with the true ball state it keeps the ball 1.4 s at 3 cm and 1.6 s at 10 cm, against v2's 10.4 / 15.4 s. The bounce height
+does lock to the stroke, but the arm follows a 3.5–6 Hz stroke poorly (the blade sags up to 3 cm) and the ball walks off
+sideways. A dead end on this arm. Kept as code for the record.
+
+**v2 down a perception ladder (time kept per drop):**
+
+| perception in sim | 3 cm | 6 cm |
+|---|---|---|
+| true ball state (`ideal`) | 10.4 s (44 % full 20 s) | 15.4 s |
+| perfect detector, 30 fps, 40–60 ms: the predictor's error only (`clean`) | 4.4 s | 7.9 s |
+| 30 fps, 40–60 ms, the noise, outliers and drops of `REALISTIC` (`fast`) | 2.3 s | |
+| Albert's older camera timing (`albert`) | 1.5 s | |
+| B15/B16's measured misses: drops and outliers up to 50 % (`measured`) | 1.0 s | |
+
+Albert in B15/B16 keeps the ball about 1 s per catch, so the `measured` sim reproduces the robot. The policy is not the limit:
+each step of worse perception roughly halves the time, 10x in all. With good perception a higher apex is better (6 cm beats
+3 cm), the reverse of what the noisy camera showed.
+
+**Where the detector misses on Albert (B16, frames in catches).** No detection: 20 % with the ball on the blade (predicted
+height < 0.5 cm), 28 % at 0.5–1.5 cm, 39 % at 1.5–3 cm, 50 % at 3–6 cm; 30 % in the blade's middle, 60 % beyond 5 cm from the
+centre. Misses come in runs (many of 5–15 frames, 0.17–0.5 s, enough for the 0.5 s unseen test). The silhouette fit
+(`refine_ball`) threw away 379 of 1413 coarse detections (27 %), so it alone makes most of the gaps. Detections the
+predictor rejects sit about 4 cm nearer the camera along the ray: an apparent radius too large, which is the silhouette
+fit's or the blob's size.
+
+Next: record full-resolution crops of every frame on Albert (`--ball-crops`) and fix the detector offline on them: why the
+silhouette fit fails, the in-air search, and the blade's edge.
