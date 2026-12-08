@@ -647,3 +647,9 @@ v6 is worse than v2: it holds the ball half as long and never reaches its target
 Same as B14 (`--tilt-adapt 0.03 --tilt-adapt-max 0.1`), started from zero. 26 catches, 27.6 s bouncing in 90 s (18.4 s per minute; B14 16.0), 5.5 bounces per catch, apex 3.3 ± 1.7 cm.
 
 The correction grew steadily and never settled: (−0.6, +1.4)° at 22 s, (−1.9, +2.9)° at 45 s, (−4.6, +3.8)° at 68 s, (−5.0, +5.0)° at the end. It touched the 0.1 g bound (5.7°) 4 % of the time. Catches got longer as it grew: the first half of the run bounced 9.3 s, the second 18.2 s, and the last three catches (correction about 5°) lasted 3.0, 2.3 and 2.2 s with 15–20 bounces each. Saved (−5.0, +5.0)° for B16.
+
+## B16: from the saved correction, bound 0.15 g
+
+Started from B15's (−5.0, +5.0)°. 28 catches, 26.4 s bouncing in 90 s (17.6 s per minute, B15 18.4), 0.9 s and 4.6 bounces per catch. The correction kept drifting, to (−7.7, +6.8)° at most and (−6.5, +6.5)° at the end, without longer catches: it is no longer the limit.
+
+Why catches end (replay of the loss test, B15 / B16): off the blade 7 / 9, predictor reset 11 / 8, ball unseen for 0.5 s 9 / 12. Perception in catches: 32 / 36 % of frames have no detection, and the predictor rejects 25 % of the rest (rejected detections sit about 4 cm nearer the camera along the ray and 2 cm higher than predicted). About half the frames during a catch are usable, i.e. 2–3 per 0.16 s bounce at 3 cm.
