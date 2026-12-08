@@ -128,6 +128,10 @@ def main():
                         "camera calibration's few-mm bias (varying with the arm's pose) no longer gets good frames gated out "
                         "(sim, whole pipeline, 3 cm target: 2.6 px 1.4-2.1 s per drop, 4 px 2.3 s, 6 px 11 s, 8-10 px the whole "
                         "90 s session)")
+    p.add_argument("--recover", type=float, default=0.0, metavar="S",
+                   help="bounce mode: when the predictor loses the ball (reset after rejections, or unseen for 0.5 s) but last had it "
+                        "over the blade, hold the blade level and re-acquire it from the next detections for up to S s instead of "
+                        "ending the catch (0: end it, the old way); a ball off the blade, below or too high still ends it")
     p.add_argument("--tilt-adapt", type=float, default=0.0, metavar="GAIN",
                    help="bounce mode: learn the paddle's flat error online from where the ball sits while bouncing (the slow mean of "
                    "the predictor's ball, unit g per s per blade radius) and add it to the policy's blade gravity, so the policy tilts "
@@ -614,6 +618,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         air_miss = float(_os.environ.get("SIM_AIR_MISS", "0"))  # as on Albert (B2-B8): the ball above 2 cm often unseen
                         if tr is not None and air_miss > 0 and tr["rel"][2] - BALL_R - BLADE_HT > 0.02 and np.random.uniform() < air_miss:
                             res.update(det=None, z3=None, R3=None, uw=None, R=None)
+                        drop = float(_os.environ.get("SIM_DROP", "0"))  # any frame lost (B15/B16 on Albert: ~1/3 in a catch)
+                        if drop > 0 and np.random.uniform() < drop:
+                            res.update(det=None, z3=None, R3=None, uw=None, R=None)
                         drel = b_R.T @ (res["z3"] - b_c) if res.get("z3") is not None else np.full(3, np.nan)
                         dd = res.get("det")
                         res["truth_row"] = ([*tr["rel"], *tr["px"], tr["r_px"], tr["dist"]] if tr else [np.nan] * 7) + [*drel] + (
@@ -648,6 +655,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         if guard_ctx and not guard_ctx.running:
             guard_ctx.__enter__()
         mode, seen, n_catch, t_start_bal = "wait", 0, 0, 0.0
+        blind_since, n_recovered, n_blind = None, 0, 0  # --recover: holding level while the predictor re-acquires the ball
         last_ft_wait, n_track, rest_wait, rest_run = None, 0, 0, 0  # bounce mode: tracking the dropped ball while waiting
         armed = not a.arm_rest  # bounce mode: a catch starts only after the ball rested near the centre (radius scale measured)
         recent = []  # consecutive on-blade detections while waiting (t, uw): balancing starts from a straight, slow track
@@ -775,6 +783,18 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     x = obs_b.ball()
                     if x is not None:
                         last_uw = x[:2]
+                    if a.recover and a.bounce and blind_since is not None:  # holding level, re-acquiring
+                        if x is not None and fresh and accepted and np.hypot(*x[:2]) < BLADE_R - BALL_R:
+                            print(f"  ball back after {t - blind_since:.2f} s blind", flush=True)
+                            blind_since, n_recovered = None, n_recovered + 1
+                            obs_b.hist[:] = 0.0  # the policy restarts from a level, still blade: no stale action history
+                            act_prev = np.zeros(5)
+                    elif a.recover and a.bounce and (x is None or t - last_seen > LOST_AFTER_S):
+                        if x is None or np.hypot(*last_uw) < BLADE_R - 0.5 * BALL_R:  # last seen over the blade: wait for it
+                            blind_since, n_blind = t, n_blind + 1
+                            t_keep = obs_b.kf.t; obs_b.kf.reset(); obs_b.kf.t = t_keep  # restart from two consistent detections
+                            x = None
+                    blind = a.recover and a.bounce and blind_since is not None
                     off = x is None or np.hypot(*x[:2]) > BLADE_R - 0.5 * BALL_R
                     rested = False
                     if a.bounce and x is not None:  # in the air above the blade, the ball may be outside the disc for a moment
@@ -782,7 +802,13 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         off = (off and hh < 0.02) or hh < -0.03 or hh > 0.4
                         rest_run = rest_run + 1 if (hh < 0.005 and abs(vhh) < 0.2) else 0
                         rested = rest_run >= 50  # at rest for 1 s: the policy cannot launch it again
-                    if t - last_seen > LOST_AFTER_S or x is None or off or rested:
+                    if blind and t - blind_since <= a.recover:  # blind: the blade back to level (0.2 rad/s at most), no policy
+                        dq, _ = level_dq(kin_level, q_arm, quat, q[WAIST_IDX])
+                        q_target = np.clip(q_target + np.clip(0.5 * dq, -0.004, 0.004), q_lo, q_hi)
+                    elif t - last_seen > LOST_AFTER_S or x is None or off or rested:
+                        if blind:
+                            print(f"  not re-acquired within {a.recover:.1f} s", flush=True)
+                        blind_since = None
                         if rested:
                             print(f"  ball at rest after {t - t_start_bal:.1f} s: WAIT, drop it onto the paddle again")
                         else:
@@ -864,7 +890,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   f"detected {1000 * np.median(T[:, 4] - T[:, 3]):.1f} ms later"
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
-        print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total")
+        print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total"
+              + (f"; --recover: {n_blind} times blind, {n_recovered} re-acquired" if a.recover else ""))
         if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt
             save_tilt_correction(a, obs_b.g_corr)
             print(f"tilt correction: u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg, saved for the next run")

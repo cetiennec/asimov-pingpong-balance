@@ -686,3 +686,11 @@ fit's or the blob's size.
 
 Next: record full-resolution crops of every frame on Albert (`--ball-crops`) and fix the detector offline on them: why the
 silhouette fit fails, the in-air search, and the blade's edge.
+
+## 2026-12-08: three controller changes
+
+1. **`run_policy --recover S`.** When the predictor loses the ball (a reset after rejections, or unseen for 0.5 s) but last had it over the blade, the blade goes back to level and the predictor restarts from the next two consistent detections; the policy resumes if the ball is found over the blade within S s, otherwise the catch ends as before. A ball off the blade, below it or too high still ends the catch at once. In B15/B16 about two thirds of the catches ended on a reset or unseen ball. The whole-pipeline sim (`run_policy --sim`, `SIM_DROP` added: frames lost at any height) was no test of it: there the ball ends up resting on the blade for most of the run. To be judged on Albert.
+2. **`albert_bounce_v7` (HF Job 6b1814b3126924c4c8502d8c, `jobs/bounce-v7-unc-4f206c5`).** v2 fine-tuned with the predictor's confidence as two more inputs (`train.py --unc-obs`: time since the last accepted detection / 0.5 s, position sd / 3 cm, `BallKF3D.confidence`) on the camera measured in B15/B16 (up to half the frames dropped, up to half the rest outliers, 60 % in-air misses, 28–31 fps, 50–100 ms), target apex 2.5–6 cm, 800 iterations. The job then runs `eval_bounce` for v2 and v7 on the measured, fast, clean and ideal cameras at 3 and 6 cm.
+3. **Relaunching a ball at rest: not built.** The arm brakes slower than gravity (sim, the policy cannot launch a resting ball either), so an upward stroke cannot throw the ball off the blade. A ball at rest still needs a drop by hand.
+
+**Faster camera, same detector (sim, v2, time kept per drop, 3 / 6 cm):** 30 fps (`fast`) 2.3 / 3.2 s; 60 fps with the same noise, outliers and drops (`cam60`) 1.9 / 2.3 s; 120 fps global shutter with low noise (`gs120`) 3.4 / 4.6 s; a perfect detector at 30 fps (`clean`) 4.4 / 7.9 s. Frame rate alone buys nothing; clean detections (no misses, no outliers, accurate size) are what count.
