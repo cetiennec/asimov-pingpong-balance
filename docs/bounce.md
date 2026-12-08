@@ -629,3 +629,15 @@ end, and the next `--tilt-adapt` run starts from it (`--tilt-adapt-init zero` af
 control log has `corr_u`, `corr_w` (unit g). Sim check, 1.15 deg offset, two 20 s runs in a row: the second started at
 (-1.6, +2.4) deg and bounced 13.0 s against 7.4. It kept growing, to (-2.9, +4.1) deg, past the offset: the integrator has no
 leak, so it also takes up the policy's own centring bias; if it sits at the bound on Albert, a leak or a lower gain is next.
+
+## v6: medium bounces (8–15 cm), sim result
+
+HF job 6b16847ddccc34da945cd495, 800 iterations from v2, 13.9 M steps. Eval: 6 runs of 60 s per row.
+
+| policy | target | bouncing of 60 s | kept per drop | apex reached |
+|---|---|---|---|---|
+| v2 | 3 cm | 41.5 s | 3.7 s | 4.0 cm |
+| v6 | 10 cm | 20.5 s | 0.9 s | 8.1 cm |
+| v6 | 13 cm | 16.3 s | 0.8 s | 8.1 cm |
+
+v6 is worse than v2: it holds the ball half as long and never reaches its target apex (8 cm whatever the target). Medium bounces are not easier for this setup. v2 at 3 cm stays the robot policy; v6 is not synced to Albert.
