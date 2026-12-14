@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import threading
 
+import numpy as np
+
 
 _OPEN = []
 
@@ -77,6 +79,8 @@ class FrameRecorder:
             img, received_at, t_capture = item
             try:
                 small = img[::self.scale, ::self.scale, :3]
+                if small.ndim == 2:  # a grey image (the Gemini's infrared)
+                    small = np.repeat(small[:, :, None], 3, axis=2)
                 h, w = small.shape[:2]
                 h, w = h - h % 2, w - w % 2  # yuv420p needs even sizes
                 if self.proc is None:

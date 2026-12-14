@@ -15,4 +15,5 @@ ssh -o BatchMode=yes "$PI" 'cd asimov-pingpong-balance && [ -d .venv ] || python
   .venv/bin/pip install -q --upgrade pip
   .venv/bin/pip install -q "numpy<2.6" scipy "mujoco==4.0.1" menlo-sdk imageio imageio-ffmpeg pillow
   .venv/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+  .venv/bin/pip install -q --no-deps pyorbbecsdk2  # the Gemini 335 (albert/gemini_camera.py); its deps are for its examples
   OPENBLAS_NUM_THREADS=1 .venv/bin/python -c "import albert.run_policy; from asimov_pp.ppo import load_policy; load_policy(\"outputs/albert_v3_final/best.pt\"); print(\"Pi ready\")"'

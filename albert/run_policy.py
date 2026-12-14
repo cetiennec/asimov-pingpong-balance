@@ -161,6 +161,13 @@ def main():
                    "through Edge and LiveKit: needs Edge started with --no-camera; capture times from the kernel's per-frame stamp")
     p.add_argument("--direct-cam-offset", type=float, default=(json.loads((__import__("pathlib").Path(__file__).resolve().parent / "camera_latency_direct.json").read_text())["offset_s"] if (__import__("pathlib").Path(__file__).resolve().parent / "camera_latency_direct.json").exists() else 0.03),
                    help="--direct-camera: kernel stamp - what the frame shows, s (albert.measure_latency --direct-camera)")
+    p.add_argument("--gemini", action="store_true", help="the Orbbec Gemini 335 in the brow instead of the head camera "
+                   "(albert/gemini_camera.py): infrared stereo at 90 fps, the ball triangulated (albert/stereo_ball.py), "
+                   "camera pose from albert/camera_calibration_gemini.json; aims the camera's optical axis at the blade")
+    p.add_argument("--ir-exposure", type=int, default=1000, help="--gemini: infrared exposure, us")
+    p.add_argument("--ir-gain", type=int, default=None, help="--gemini: infrared gain (default: as the camera is set)")
+    p.add_argument("--ir-polarity", type=int, default=1, choices=(1, -1),
+                   help="--gemini: the ball brighter (1) or darker (-1) than what is around it in the infrared image")
     p.add_argument("--cam-latency", type=float, default=CAMERA_LATENCY_S, help="camera capture -> reception, s (measure it)")
     p.add_argument("--edge-gains", action="store_true", help="let Asimov Edge use its own gain table instead of the training gains")
     p.add_argument("--log", default="logs/run.csv", help="run log; also <log>_frames.csv, <log>.jsonl (robot recording), <log>_detect.mp4")
@@ -219,6 +226,12 @@ def main():
     if not a.sim:
         a.log = unique_log(a.log)  # never overwrite an earlier run
         allow_link_hiccups()
+    if a.gemini:
+        if a.sim:
+            sys.exit("--gemini: on Albert only (the sim renders the old head camera)")
+        a.aim_camera = True  # the Gemini looks 25 deg below the head's x axis
+        if a.debug_video is None:
+            a.debug_video = ""  # the colour masks do not apply to infrared images
     if a.camera_video is None:
         a.camera_video = a.log.replace(".csv", "_camera.mp4")
     if a.debug_video is None:  # the raw recording supersedes it (the masks can be redrawn from it offline): it cost the
@@ -239,8 +252,12 @@ def main():
             sys.exit("Hang Albert from its gantry (for --stance: rope attached, slack once in the stance), then run again with "
                      "--supported. Joint control turns its balancing off.")
         from menlo.asimov import Robot
-        robot = Robot().connect("udp" if a.direct_camera else "hybrid")  # --direct-camera: Edge publishes no camera
+        robot = Robot().connect("udp" if a.direct_camera or a.gemini else "hybrid")  # --direct-camera: Edge publishes no camera
     calib = load_calibration(sim=a.sim)
+    if a.gemini:  # the left infrared camera's pose in the head and its lens; the ball colour stays the head camera's (unused)
+        from albert.gemini_camera import CALIB_FILE_GEMINI
+        calib = dict(json.loads(CALIB_FILE_GEMINI.read_text()), ball=calib["ball"])
+        print(f"camera: Gemini 335 infrared stereo ({calib.get('source', 'calibrated')})", flush=True)
     if a.sim and a.freestand:  # the camera this sim renders, exactly (the sim calibration was fitted with the head elsewhere)
         calib = robot.exact_calibration(calib)
     elif a.sim and _os.environ.get("SIM_EXACT_CAM", "") not in ("", "0"):  # diagnostics: the rendered camera, not its calibration
@@ -384,7 +401,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
 
         dbg = []
         from albert.frame_recorder import FrameRecorder
-        rec = FrameRecorder(a.camera_video) if a.camera_video else None
+        rec = (FrameRecorder(a.camera_video, fps=90 if a.gemini else 22, max_queue=180 if a.gemini else 44)
+               if a.camera_video else None)  # --gemini: the left infrared image, every frame
         det_out = {"uw": None, "R": None, "t_cap": None, "frame": None, "seen": False}
         det_times = []
         det_timing = save_logs.det_timing = []  # robot: per detected frame, where the camera latency goes (<log>_timing.csv)
@@ -407,6 +425,13 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             from albert.direct_camera import DirectCamera
             cam_src = DirectCamera()
             print(f"camera: /dev/video0 directly ({cam_src.fps:g} fps), capture time = kernel stamp - {1000 * a.direct_cam_offset:.0f} ms", flush=True)
+        elif a.gemini:
+            from albert.gemini_camera import GeminiCamera
+            cam_src = GeminiCamera(a.ir_exposure, a.ir_gain)
+            import atexit
+            atexit.register(cam_src.close)
+            print(f"camera: {cam_src.name} {cam_src.width}x{cam_src.height} @ {cam_src.fps} fps, exposure {cam_src.exposure_us} us, "
+                  f"gain {cam_src.gain}, baseline {1000 * cam_src.baseline:.1f} mm; capture time = exposure", flush=True)
 
         def _detector():
             """Each new camera frame -> ball (u, w) on the blade, paired with the arm pose at its capture time."""
@@ -420,7 +445,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     continue
                 last = f.received_at
                 age_pick = getattr(f, "age_s", np.nan)  # decoded and converted -> picked up by the detector
-                t_cap = f.captured_at - a.direct_cam_offset if hasattr(f, "captured_at") else f.received_at - a.cam_latency
+                t_cap = (f.captured_at - (0.0 if a.gemini else a.direct_cam_offset) if hasattr(f, "captured_at")
+                         else f.received_at - a.cam_latency)
                 with det_lock:
                     i = max(0, bisect.bisect_right(hist_t, t_cap) - 1)
                     st = hist_s[i] if hist_s else None
@@ -432,7 +458,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 time.sleep(0)  # let the 50 Hz control loop run between the heavy steps
                 t_d = time.perf_counter()
                 frame_t["t"] = t_cap
-                res = find_ball(img, 4)
+                res = find_ball_stereo(f) if a.gemini else find_ball(img, 4)
                 det_times.append(time.perf_counter() - t_d)
                 time.sleep(0)
                 uw = res["uw"]
@@ -445,6 +471,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     dbg.append((debug_image(img, ball, step=4), uw, t_cap))
 
         fx = cam._intr(cam.p[6])[0]
+        gem_baseline = calib.get("baseline_m", 0.0504)
         det_stats = {"coarse_blade": 0, "coarse_air": 0, "refine_failed": 0}  # bounce mode, for the end report
         n_crops = [0]
         if a.ball_crops:
@@ -541,6 +568,49 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 last_px.update(t=frame_t["t"], px=(det[0], det[1]))
                 sc = float(np.median(r_scale)) if len(r_scale) >= 5 else 1.0
                 out["z3"], out["R3"] = ball_3d(cam, (det[0], det[1], det[2] / sc), hp, hR, *a.det_noise)
+            return out
+
+        def find_ball_stereo(f):
+            """--gemini: one stereo pair (kin_cam at its capture pose) -> the same dict as find_ball: the ball found in the left
+            infrared image, matched in the right one and triangulated (z3, R3: bounce mode); on the blade, uw from the left
+            ray and the blade plane (steadier at rest than the stereo depth)."""
+            from albert.stereo_ball import detect_stereo
+            hp, hR = kin_cam.head_pose(); b_c, b_R = kin_cam.blade_frame()
+            out = dict(uw=None, R=None, z3=None, R3=None, det=None, air=False, hint=(np.nan, np.nan))
+            if a.roi:
+                roi = (air_roi(cam, hp, hR, b_c, b_R, BLADE_R + 0.04, AIR_HEIGHT, step=2) if a.bounce
+                       else blade_roi(cam, hp, hR, b_c, b_R, BLADE_R + 0.04, step=2))
+                if roi is None:
+                    return out
+            else:
+                roi = None
+            _, depth = cam.project(b_c, hp, hR)
+            r_px = float(fx * BALL_R / depth) if depth > 0.05 else None
+            hints = (air_hints() if a.bounce else det_hints()) if a.det_hints else {}
+            expect = hints.get("expect")
+            if expect is not None:
+                out["hint"] = expect
+            res = detect_stereo(f, cam, gem_baseline, roi, r_px=r_px, expect=expect,
+                                gate_px=(4.0 * r_px + 20.0) if (expect is not None and r_px) else None,
+                                polarity=a.ir_polarity, head_pose=(hp, hR))
+            if res is None:
+                return out
+            det, z3 = res["det"], res["z3"]
+            h = float(b_R[:, 2] @ (z3 - b_c))  # height of the ball centre above the blade's mid-plane
+            out.update(det=det, air=h > BLADE_HT + BALL_R + 0.012)
+            if not out["air"]:
+                out["uw"], out["R"] = ball_on_blade_cov(cam, det[:2], hp, hR, b_c, b_R)
+            if a.bounce:
+                out["z3"], out["R3"] = z3, res["R3"]
+                last_px.update(t=frame_t["t"], px=(det[0], det[1]))
+            if a.ball_crops and n_crops[0] < a.ball_crops_max:
+                from PIL import Image
+                R_ = int(3 * det[2]); x_, y_ = int(det[0]), int(det[1])
+                im_ = np.hstack([f.L[max(0, y_ - R_):y_ + R_, max(0, x_ - R_):x_ + R_],
+                                 f.R[max(0, y_ - R_):y_ + R_, max(0, int(res["xr"]) - R_):int(res["xr"]) + R_]])
+                if im_.size:
+                    Image.fromarray(im_).save(_os.path.join(a.ball_crops, f"{frame_t['t']:.4f}_{x_}_{y_}_{'air' if out['air'] else 'blade'}.png"))
+                    n_crops[0] += 1
             return out
 
         def det_hints():
