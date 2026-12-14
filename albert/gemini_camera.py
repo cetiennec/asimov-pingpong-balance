@@ -17,6 +17,7 @@ libusb backend fails with "openUsbDevice failed" without Orbbec's udev rules). p
 from __future__ import annotations
 
 import argparse
+import atexit
 import threading
 import time
 
@@ -91,6 +92,7 @@ class GeminiCamera:
         self.pipe.start(cfg)
         self._t = threading.Thread(target=self._loop, daemon=True)
         self._t.start()
+        atexit.register(self.close)  # stop the SDK's pipeline before the interpreter ends ("terminate called ..." otherwise)
 
     def set_ir(self, exposure_us=None, gain=None, laser=None):
         """Manual infrared exposure (us) and gain; laser False: dot projector off (its dots would clutter the ball search)."""
