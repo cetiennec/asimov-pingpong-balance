@@ -58,7 +58,7 @@ def snapshot(robot, kin, ball, sim_spot=None, hold=None, gem=None):
     else:
         input("  ... ball on the spot, hands away, then Enter ")
         t_ask = time.monotonic()
-    for _ in range(40):
+    for _ in range(12 if gem else 40):  # the Gemini: ~1 s (a ball at rest is in every frame or none)
         f = (gem[0] if gem else robot.camera).latest()
         if f is not None and (sim_spot is not None or f.received_at > t_ask + 0.3):  # a frame taken after Enter
             miss = {}
@@ -78,13 +78,13 @@ def snapshot(robot, kin, ball, sim_spot=None, hold=None, gem=None):
     return (np.array(det[:2]), kin.head_pose(), kin.blade_frame(), det), f
 
 
-def _detect_gemini(robot, kin, f, gcam, seed, polarity, bg=None, miss=None):
+def _detect_gemini(robot, kin, f, gcam, seed, polarity, miss=None):
     """The ball resting on the blade in a Gemini pair: searched around the blade as the seed (CAD) pose places it, widened
-    (the seed can be a few degrees off), first in the difference with the empty paddle (bg: the calibration sheet is as
-    bright as the ball in infrared), then in the frame itself. Returns (x, y, r, p_cam (3,)) or None; miss (a dict) gets
-    the search region and size for the debug dump."""
+    (the seed can be a few degrees off): a bright disc of the ball's size against the ring around it (detect_disc: a hand
+    touching the ball made the blob search fail, 2026-12-14), else the blob search. Returns (x, y, r, p_cam (3,)) or None;
+    miss (a dict) gets the search region and size for the debug dump."""
     from albert.ball_camera import blade_roi
-    from albert.stereo_ball import detect_stereo
+    from albert.stereo_ball import detect_disc, detect_stereo
     s = robot.get_state()
     q = np.array(s.joint_pos)
     kin.update(fw_to_mjcf(q[ARM_IDX]), waist=q[WAIST_IDX], neck_yaw=q[NECK_YAW_IDX], neck_pitch=q[NECK_PITCH_IDX], base_quat=s.quat)
@@ -92,32 +92,26 @@ def _detect_gemini(robot, kin, f, gcam, seed, polarity, bg=None, miss=None):
     roi = blade_roi(seed, hp, hR, bc, bR, 0.076 + 0.04, margin_px=60, step=2)
     _, depth = seed.project(bc, hp, hR)
     r_px = seed.lens["fx"] * 0.020 / depth if depth > 0.05 else None
-    res = None
-    if bg is not None:
-        res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, bg=bg)
+    res = detect_disc(f, seed, gcam.baseline, roi, r_px) if r_px else None  # tolerates fingers still on the ball
     if res is None:
         res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, polarity=polarity)
-    if res is None and bg is not None:  # the seed pose far off: the whole difference image (only the ball changed)
-        res = detect_stereo(f, seed, gcam.baseline, None, r_px=None, bg=bg)
     if miss is not None:
         miss.update(roi=np.array(roi, float), r_px=np.nan if r_px is None else r_px)
     return None if res is None else (*res["det"], res["p_cam"])
 
 
 def _save_miss(f, gem, miss, n):
-    """A spot the Gemini missed: the raw pair, the empty-paddle background and the search region to logs/ (copied back to
-    the Mac by onboard.sh), plus a picture: left = the frame with the search region, right = |frame - empty paddle|."""
+    """A spot the Gemini missed: the raw pair and the search region to logs/ (copied back to the Mac by onboard.sh), plus
+    a picture: left image with the search region | right image."""
     import imageio
     from albert.gemini_camera import stretch
     LOGS = ROOT.parent / "logs"; LOGS.mkdir(exist_ok=True)
-    bg = gem[3] if len(gem) > 3 and gem[3] is not None else (np.zeros_like(f.L), np.zeros_like(f.R))
-    np.savez_compressed(LOGS / f"calib_gemini_miss_{n}.npz", L=f.L, R=f.R, bgL=bg[0], bgR=bg[1], **miss)
+    np.savez_compressed(LOGS / f"calib_gemini_miss_{n}.npz", L=f.L, R=f.R, **miss)
     view = np.stack([stretch(f.L)] * 3, -1)
     if "roi" in miss:
         x0, y0, x1, y1 = [int(np.clip(v, 0, d - 1)) for v, d in zip(miss["roi"], (640, 480, 640, 480))]
         view[[y0, y1], x0:x1 + 1] = (0, 120, 255); view[y0:y1 + 1, [x0, x1]] = (0, 120, 255)
-    diff = np.abs(f.L.astype(np.float32) - bg[0])
-    diff = np.stack([np.clip(diff * 255.0 / max(8.0, np.percentile(diff, 99.9)), 0, 255).astype(np.uint8)] * 3, -1)
+    diff = np.stack([stretch(f.R)] * 3, -1)
     imageio.imwrite(LOGS / "calibration_mask_gemini.png", np.hstack([view, diff]))
 
 
@@ -275,24 +269,10 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 time.sleep(0.1)
             if a.gem:
                 from albert.gemini_camera import stretch
-                if not a.sim:
-                    input("  paddle EMPTY (calibration sheet on it, no ball), hands and arms out of view, then Enter ")
-                time.sleep(0.3)
-                Ls, Rs, last_seq = [], [], None
-                for _ in range(100):  # the empty paddle: median of 15 pairs, the background the ball is found against
-                    g = a.gem[0].latest()
-                    if g is not None and g.sequence != last_seq:
-                        Ls.append(g.L); Rs.append(g.R); last_seq = g.sequence
-                        if len(Ls) == 15:
-                            break
-                    time.sleep(0.02)
-                bg = (np.median(Ls, 0).astype(np.float32), np.median(Rs, 0).astype(np.float32))
-                a.gem = (*a.gem[:3], bg)
-                f = g
                 LOGS = ROOT.parent / "logs"; LOGS.mkdir(exist_ok=True)
                 imageio.imwrite(LOGS / "calibration_view_gemini.png", np.hstack([stretch(f.L), stretch(f.R)]))
-                print(f"  empty paddle recorded ({len(Ls)} pairs, grey level {f.L.mean():.0f}/255); view (left | right, "
-                      f"contrast-stretched) in {LOGS / 'calibration_view_gemini.png'}")
+                print(f"  Gemini view (grey level {f.L.mean():.0f}/255; left | right, contrast-stretched) in "
+                      f"{LOGS / 'calibration_view_gemini.png'}")
             else:
                 imageio.imwrite(ROOT / "calibration_view.png", debug_image(f.to_numpy(), ball))
                 print(f"  head-camera view saved to {ROOT / 'calibration_view.png'} (blue = paddle found)")

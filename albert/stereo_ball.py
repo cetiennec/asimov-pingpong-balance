@@ -119,6 +119,71 @@ def match_right(R_img, left, f, baseline, z_range=(0.15, 1.0), polarity=1, expec
     return best
 
 
+def _disc_score(sub, r):
+    """Mean brightness inside the ball (a 1.2 r square) minus the 40th percentile of 16 points on a ring at 1.5 r: high for a bright disc of
+    radius r even when fingers cover part of its surroundings (a top hat / roundness test merges the ball with the hand)."""
+    m_in = ndimage.uniform_filter(sub, size=max(3, int(1.2 * r) | 1), mode="nearest")  # a square inside the ball
+    sm = ndimage.uniform_filter(sub, 3)
+    ring = np.stack([np.roll(sm, (-int(round(1.5 * r * np.sin(a))), -int(round(1.5 * r * np.cos(a)))), (0, 1))
+                     for a in np.linspace(0, 2 * np.pi, 16, endpoint=False)])
+    score = m_in - np.partition(ring, 6, axis=0)[6]  # ~40th percentile of the ring
+    b = int(1.6 * r) + 1
+    score[:b] = score[-b:] = 0; score[:, :b] = score[:, -b:] = 0
+    return score
+
+
+def disc_peaks(img, roi, r_px, min_score=12.0, n=3):
+    """Bright discs of radius ~r_px in img[roi], hand-tolerant (_disc_score): [(x, y, r_px, score)] best first, the centre
+    sub-pixel from the score's peak at full resolution (not a centroid, which a touching hand would pull)."""
+    H, W = img.shape
+    x0, y0 = max(0, int(roi[0])), max(0, int(roi[1]))
+    x1, y1 = min(W, int(roi[2])), min(H, int(roi[3]))
+    if x1 - x0 < 4 * r_px or y1 - y0 < 4 * r_px:
+        return []
+    sc = _disc_score(img[y0:y1:2, x0:x1:2].astype(np.float32), r_px / 2)
+    out = []
+    for _ in range(n):
+        k = np.unravel_index(int(sc.argmax()), sc.shape)
+        if sc[k] < min_score:
+            break
+        cy, cx = y0 + 2 * k[0], x0 + 2 * k[1]
+        m = int(2.2 * r_px)
+        fy0, fx0 = max(0, cy - m), max(0, cx - m)
+        fine = _disc_score(img[fy0:min(H, cy + m + 1), fx0:min(W, cx + m + 1)].astype(np.float32), r_px)
+        j = np.unravel_index(int(fine.argmax()), fine.shape)
+        dy = dx = 0.0
+        if 0 < j[0] < fine.shape[0] - 1 and 0 < j[1] < fine.shape[1] - 1:  # parabola through the peak and its neighbours
+            a, b_, c = fine[j[0] - 1, j[1]], fine[j], fine[j[0] + 1, j[1]]
+            dy = 0.5 * (a - c) / (a - 2 * b_ + c) if a - 2 * b_ + c < 0 else 0.0
+            a, c = fine[j[0], j[1] - 1], fine[j[0], j[1] + 1]
+            dx = 0.5 * (a - c) / (a - 2 * b_ + c) if a - 2 * b_ + c < 0 else 0.0
+        out.append((fx0 + j[1] + dx, fy0 + j[0] + dy, float(r_px), float(sc[k])))
+        rr = int(1.5 * r_px / 2) + 1
+        sc[max(0, k[0] - rr):k[0] + rr + 1, max(0, k[1] - rr):k[1] + rr + 1] = 0
+    return out
+
+
+def detect_disc(frame, cam, baseline, roi, r_px, expect=None, gate_px=None, z_range=(0.15, 1.0)):
+    """detect_stereo's hand-tolerant variant for a ball at rest (calibration: fingers may still touch it): disc_peaks in the
+    left image, then on the same rows of the right one, the score and depth agreeing. Returns the same dict (no z3) or None."""
+    lens = cam.lens
+    f = lens["fx"]
+    cands = disc_peaks(frame.L, roi, r_px)
+    if expect is not None:
+        cands = sorted((c for c in cands if gate_px is None or np.hypot(c[0] - expect[0], c[1] - expect[1]) <= gate_px),
+                       key=lambda c: np.hypot(c[0] - expect[0], c[1] - expect[1]) - 2.0 * c[3])
+    dmin, dmax = f * baseline / z_range[1], f * baseline / z_range[0]
+    for xl, yl, _, sl in cands[:2]:
+        band = (xl - dmax - 2 * r_px, yl - 2 * r_px - 2, xl - dmin + 2 * r_px, yl + 2 * r_px + 3)
+        for xr, yr, _, sr in disc_peaks(frame.R, band, r_px):
+            d = xl - xr
+            if dmin <= d <= dmax and abs(yr - yl) <= 2.5 and 0.6 < sr / sl < 1.6 and 0.6 < (f * baseline / d) / (f * BALL_R / r_px) < 1.7:
+                p, C = triangulate(xl, yl, xr, lens, baseline)
+                if p is not None:
+                    return dict(det=(xl, yl, r_px), xr=xr, p_cam=p, C_cam=C, z3=None, R3=None)
+    return None
+
+
 def triangulate(xl, yl, xr, lens, baseline, centre_px_std=CENTRE_PX_STD, calib_std=CALIB_STD):
     """Left / right pixel centres -> ball centre in the left camera's frame (x right, y down, z forward) and its 3x3
     covariance: lateral error Z / f * s, depth error Z^2 / (f B) * sqrt(2) s, plus a calibration floor."""
