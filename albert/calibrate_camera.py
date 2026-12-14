@@ -61,12 +61,16 @@ def snapshot(robot, kin, ball, sim_spot=None, hold=None, gem=None):
     for _ in range(40):
         f = (gem[0] if gem else robot.camera).latest()
         if f is not None and (sim_spot is not None or f.received_at > t_ask + 0.3):  # a frame taken after Enter
-            det = detect(f.to_numpy(), ball) if gem is None else _detect_gemini(robot, kin, f, *gem)
+            miss = {}
+            det = detect(f.to_numpy(), ball) if gem is None else _detect_gemini(robot, kin, f, *gem, miss=miss)
             if det is not None:
                 break
         if sim_spot is None:
             time.sleep(0.05)
     else:
+        if gem is not None and f is not None and sim_spot is None:
+            snapshot.misses = getattr(snapshot, "misses", 0) + 1
+            _save_miss(f, gem, miss, snapshot.misses)
         return None, f
     s = robot.get_state()
     q = np.array(s.joint_pos)
@@ -74,9 +78,11 @@ def snapshot(robot, kin, ball, sim_spot=None, hold=None, gem=None):
     return (np.array(det[:2]), kin.head_pose(), kin.blade_frame(), det), f
 
 
-def _detect_gemini(robot, kin, f, gcam, seed, polarity):
+def _detect_gemini(robot, kin, f, gcam, seed, polarity, bg=None, miss=None):
     """The ball resting on the blade in a Gemini pair: searched around the blade as the seed (CAD) pose places it, widened
-    (the seed can be a few degrees off). Returns (x, y, r, p_cam (3,)) or None."""
+    (the seed can be a few degrees off), first in the difference with the empty paddle (bg: the calibration sheet is as
+    bright as the ball in infrared), then in the frame itself. Returns (x, y, r, p_cam (3,)) or None; miss (a dict) gets
+    the search region and size for the debug dump."""
     from albert.ball_camera import blade_roi
     from albert.stereo_ball import detect_stereo
     s = robot.get_state()
@@ -86,8 +92,31 @@ def _detect_gemini(robot, kin, f, gcam, seed, polarity):
     roi = blade_roi(seed, hp, hR, bc, bR, 0.076 + 0.04, margin_px=60, step=2)
     _, depth = seed.project(bc, hp, hR)
     r_px = seed.lens["fx"] * 0.020 / depth if depth > 0.05 else None
-    res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, polarity=polarity)
+    res = None
+    if bg is not None:
+        res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, bg=bg)
+    if res is None:
+        res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, polarity=polarity)
+    if miss is not None:
+        miss.update(roi=np.array(roi, float), r_px=np.nan if r_px is None else r_px)
     return None if res is None else (*res["det"], res["p_cam"])
+
+
+def _save_miss(f, gem, miss, n):
+    """A spot the Gemini missed: the raw pair, the empty-paddle background and the search region to logs/ (copied back to
+    the Mac by onboard.sh), plus a picture: left = the frame with the search region, right = |frame - empty paddle|."""
+    import imageio
+    from albert.gemini_camera import stretch
+    LOGS = ROOT.parent / "logs"; LOGS.mkdir(exist_ok=True)
+    bg = gem[3] if len(gem) > 3 and gem[3] is not None else (np.zeros_like(f.L), np.zeros_like(f.R))
+    np.savez_compressed(LOGS / f"calib_gemini_miss_{n}.npz", L=f.L, R=f.R, bgL=bg[0], bgR=bg[1], **miss)
+    view = np.stack([stretch(f.L)] * 3, -1)
+    if "roi" in miss:
+        x0, y0, x1, y1 = [int(np.clip(v, 0, d - 1)) for v, d in zip(miss["roi"], (640, 480, 640, 480))]
+        view[[y0, y1], x0:x1 + 1] = (0, 120, 255); view[y0:y1 + 1, [x0, x1]] = (0, 120, 255)
+    diff = np.abs(f.L.astype(np.float32) - bg[0])
+    diff = np.stack([np.clip(diff * 255.0 / max(8.0, np.percentile(diff, 99.9)), 0, 255).astype(np.uint8)] * 3, -1)
+    imageio.imwrite(LOGS / "calibration_mask_gemini.png", np.hstack([view, diff]))
 
 
 def main():
@@ -244,8 +273,24 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 time.sleep(0.1)
             if a.gem:
                 from albert.gemini_camera import stretch
-                imageio.imwrite(ROOT / "calibration_view_gemini.png", np.hstack([stretch(f.L), stretch(f.R)]))
-                print(f"  Gemini view (left | right, contrast-stretched) saved to {ROOT / 'calibration_view_gemini.png'}")
+                if not a.sim:
+                    input("  paddle EMPTY (calibration sheet on it, no ball), hands and arms out of view, then Enter ")
+                time.sleep(0.3)
+                Ls, Rs, last_seq = [], [], None
+                for _ in range(100):  # the empty paddle: median of 15 pairs, the background the ball is found against
+                    g = a.gem[0].latest()
+                    if g is not None and g.sequence != last_seq:
+                        Ls.append(g.L); Rs.append(g.R); last_seq = g.sequence
+                        if len(Ls) == 15:
+                            break
+                    time.sleep(0.02)
+                bg = (np.median(Ls, 0).astype(np.float32), np.median(Rs, 0).astype(np.float32))
+                a.gem = (*a.gem[:3], bg)
+                f = g
+                LOGS = ROOT.parent / "logs"; LOGS.mkdir(exist_ok=True)
+                imageio.imwrite(LOGS / "calibration_view_gemini.png", np.hstack([stretch(f.L), stretch(f.R)]))
+                print(f"  empty paddle recorded ({len(Ls)} pairs, grey level {f.L.mean():.0f}/255); view (left | right, "
+                      f"contrast-stretched) in {LOGS / 'calibration_view_gemini.png'}")
             else:
                 imageio.imwrite(ROOT / "calibration_view.png", debug_image(f.to_numpy(), ball))
                 print(f"  head-camera view saved to {ROOT / 'calibration_view.png'} (blue = paddle found)")
@@ -263,7 +308,8 @@ def _calibrate(a, robot, kin, ball, start, hold):
             P = bc + bR @ np.array([u, w, 0.005 + 0.020])
             samples.append((px, P, hp, hR)); truth.append((u, w, bc, bR, hp, hR))
         if len(samples) < 5:
-            sys.exit(f"only {len(samples)} detections: check the lighting and the ball thresholds (see calibration_mask.png)")
+            sys.exit(f"only {len(samples)} detections: check the lighting and the ball thresholds (see "
+                     + ("logs/calibration_mask_gemini.png and logs/calib_gemini_miss_*.npz)" if a.gem else "calibration_mask.png)"))
         frame = last.to_numpy() if last is not None else None
         if a.gem:
             _finish_gemini(a, samples, truth, stereo, frame)
@@ -294,7 +340,7 @@ def _calibrate(a, robot, kin, ball, start, hold):
 def _finish_gemini(a, samples, truth, stereo, frame):
     """--gemini: fit the left camera's pose (lens known), check it against the stereo positions, write the calibration."""
     from albert.gemini_camera import CALIB_FILE_GEMINI
-    gcam, seed, _ = a.gem
+    gcam, seed = a.gem[:2]
     spots_file = ROOT / f"calibration_spots_gemini_{time.strftime('%Y%m%d_%H%M%S')}.json"
     spots_file.write_text(json.dumps(dict(width=gcam.width, height=gcam.height, spots=[
         dict(u=u, w=w, px=np.asarray(px).tolist(), P=np.asarray(P).tolist(), hp=np.asarray(hp).tolist(), hR=np.asarray(hR).tolist(),

@@ -135,18 +135,22 @@ def triangulate(xl, yl, xr, lens, baseline, centre_px_std=CENTRE_PX_STD, calib_s
     return p, C
 
 
-def detect_stereo(frame, cam, baseline, roi, r_px=None, expect=None, gate_px=None, polarity=1, head_pose=None):
+def detect_stereo(frame, cam, baseline, roi, r_px=None, expect=None, gate_px=None, polarity=1, head_pose=None, bg=None):
     """One GeminiFrame -> dict(det=(x, y, r) in the left image, xr, p_cam, C_cam, z3, R3 (world, if head_pose)) or None.
     cam: the left camera's CameraModel (pose in the head + lens). expect: the pixel where the predictor puts the ball; then
-    the nearest candidate within gate_px wins."""
-    cands = blobs(frame.L, roi, r_px=r_px, polarity=polarity)
+    the nearest candidate within gate_px wins. bg: (L, R) of the same view without the ball (a still camera and scene):
+    the ball is searched in |frame - bg|, so it shows even on a background as bright as itself in infrared."""
+    L, R = frame.L, frame.R
+    if bg is not None:
+        L = np.abs(L.astype(np.float32) - bg[0]); R = np.abs(R.astype(np.float32) - bg[1]); polarity = 1
+    cands = blobs(L, roi, r_px=r_px, polarity=polarity)
     if expect is not None and cands:
         dist = [np.hypot(b[0] - expect[0], b[1] - expect[1]) for b in cands]
         order = np.argsort(dist)
         cands = [cands[i] for i in order if gate_px is None or dist[i] <= gate_px]
     lens = cam.lens
     for left in cands[:3]:
-        m = match_right(frame.R, left, lens["fx"], baseline, polarity=polarity)
+        m = match_right(R, left, lens["fx"], baseline, polarity=polarity)
         if m is None:
             continue
         p, C = triangulate(left[0], left[1], m[0], lens, baseline)
