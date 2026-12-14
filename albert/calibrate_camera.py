@@ -97,6 +97,8 @@ def _detect_gemini(robot, kin, f, gcam, seed, polarity, bg=None, miss=None):
         res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, bg=bg)
     if res is None:
         res = detect_stereo(f, seed, gcam.baseline, roi, r_px=r_px, polarity=polarity)
+    if res is None and bg is not None:  # the seed pose far off: the whole difference image (only the ball changed)
+        res = detect_stereo(f, seed, gcam.baseline, None, r_px=None, bg=bg)
     if miss is not None:
         miss.update(roi=np.array(roi, float), r_px=np.nan if r_px is None else r_px)
     return None if res is None else (*res["det"], res["p_cam"])
