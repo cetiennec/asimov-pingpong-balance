@@ -4,6 +4,8 @@
 
 use std::f64::consts::PI;
 
+mod stereo;
+
 struct Grid {
     h: usize,
     w: usize,

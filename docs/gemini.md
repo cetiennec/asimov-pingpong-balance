@@ -19,8 +19,8 @@ The Gemini fixes both problems:
 | | |
 |---|---|
 | `albert/gemini_camera.py` | Both infrared images, 640×480 Y8 at 90 fps, dot projector off, manual exposure. Each pair is stamped with its exposure time on the robot's clock. `python -m albert.gemini_camera` checks the camera; `--ball` prints the distance of a ball held in front of it. |
-| `albert/stereo_ball.py` | Finds the ball in the left image: a bright, round blob of the expected size. It then finds the same ball on the same rows of the right image, checks that the depth agrees with the ball's size, and triangulates. The covariance is anisotropic, larger along the line of sight. |
-| `albert/calibrate_camera.py --gemini` | The left camera's pose in the head, from the ball on the 9 blade spots (the lens comes from the camera). It prints the stereo 3D error against the arm model and writes `albert/camera_calibration_gemini.json`. |
+| `albert/stereo_ball.py` | Finds the ball in the left image: a bright, round blob of the expected size. It then finds the same ball on the same rows of the right image, checks that the depth agrees with the ball's size, and triangulates. The covariance is anisotropic, larger along the line of sight. The image work (blob search, re-centring, the disc search) runs in Rust (`rust/ball_detect/src/stereo.rs`, the same results: `tests/test_stereo_ball_rs.py`) when the library is built, else in Python (`STEREO_BALL_PY=1` forces it). |
+| `albert/calibrate_camera.py --gemini` | The left camera's pose in the head, from the ball on the 9 blade spots (the lens comes from the camera). The ball is found as a bright disc against the ring around it (`detect_disc`), which tolerates fingers still on it; the white spot sheet is as bright as the ball in infrared, so the blob search alone failed. Missed spots go to `logs/calib_gemini_miss_*.npz`. It prints the stereo 3D error against the arm model and writes `albert/camera_calibration_gemini.json`. |
 | `albert/run_policy.py --gemini` | Balancing and bouncing with the Gemini. The camera's optical axis is aimed at the blade, and the ball's 3D position (`z3`) comes from stereo. On the blade, (u, w) still comes from the left ray and the blade plane. Records the left image at 90 fps. |
 
 `albert/camera_calibration_gemini.json` starts as the CAD pose of the mount: left infrared camera at (0.124, 0.025,
@@ -33,17 +33,21 @@ The Gemini fixes both problems:
 - **Timing:** 89.9 fps with no gaps; both images carry the same stamp; about 8 ms from exposure to Python.
 - **Detector on the Pi:**
 
-  | Search region | Time per pair |
-  |---|---|
-  | Around the blade | 1.3 ms |
-  | Air column above the blade | 5.0 ms |
-  | Whole image | 9.3 ms |
+  | Search region | Python | Rust |
+  |---|---|---|
+  | Around the blade | 1.3 ms | |
+  | Air column above the blade (320×480) | 5.0–6.7 ms | 2.4 ms |
+  | Whole image | 9.3–14.8 ms | 5.1 ms |
+  | Calibration disc search (pair) | 17.6 ms | 5.8 ms |
 
   The budget is 11 ms per pair.
 - **Light:** the room's LED light gives a mean grey level of 7 of 255 at 1 ms, because LEDs emit almost no infrared. Use a
   halogen lamp or an infrared lamp on the paddle, or a longer exposure and more gain.
 
 ## Order on Albert
+
+Build the Rust library for the Pi first (`rust/ball_detect/build_pi.sh`, needs zig: `ZIG_PY=<a python with ziglang>`);
+`onboard.sh` copies it.
 
 ```bash
 albert/onboard.sh albert.gemini_camera --ball --seconds 20          # hold the ball ~40 cm in front of the brow

@@ -15,6 +15,11 @@ At 0.45 m (f = 376 px, B = 50.4 mm): disparity 42 px; 0.3 px of centre noise -> 
 """
 from __future__ import annotations
 
+import ctypes
+import os
+import sys
+from pathlib import Path
+
 import numpy as np
 from scipy import ndimage
 
@@ -23,7 +28,53 @@ CENTRE_PX_STD = 0.35   # per image, after re-centring (assumed; to be measured o
 CALIB_STD = 0.003      # the camera pose in the head, the arm model: a floor on every axis (m)
 
 
+def _load_rs():
+    """rust/ball_detect's sb_blobs / sb_disc_peaks (src/stereo.rs), or None: not built, or STEREO_BALL_PY=1."""
+    if os.environ.get("STEREO_BALL_PY"):
+        return None
+    lib = Path(__file__).resolve().parents[1] / "rust/ball_detect/target/release" / (
+        "libball_detect.dylib" if sys.platform == "darwin" else "libball_detect.so")
+    try:
+        L = ctypes.CDLL(str(lib))
+        L.sb_blobs, L.sb_disc_peaks  # an older build without them
+    except (OSError, AttributeError):
+        return None
+    z, ss, d, i, p = ctypes.c_size_t, ctypes.c_ssize_t, ctypes.c_double, ctypes.c_int, ctypes.c_void_p
+    L.sb_blobs.restype = z
+    L.sb_blobs.argtypes = [p, z, z, ss, ss, ss, ss, ss, d, i, d, d, d, d, z, p, z]
+    L.sb_disc_peaks.restype = z
+    L.sb_disc_peaks.argtypes = [p, z, z, ss, ss, ss, ss, ss, d, d, z, p]
+    return L
+
+
+_RS = _load_rs()
+RUST = _RS is not None   # blobs() / disc_peaks() run in Rust on uint8 images (the same results: tests/test_stereo_ball.py)
+
+
+def _rs_img(img):
+    img = np.asarray(img)
+    if img.dtype != np.uint8 or img.ndim != 2:
+        return None
+    return img if img.strides[1] == 1 else np.ascontiguousarray(img)
+
+
+def _rs_roi(img, roi):
+    H, W = img.shape
+    return (0, 0, W, H) if roi is None else tuple(int(v) for v in roi)
+
+
 def blobs(img, roi=None, r_px=None, polarity=1, min_contrast=10.0, k_noise=6.0, size_lim=(0.5, 1.7), step=2):
+    u8 = _rs_img(img) if RUST else None
+    if u8 is None:
+        return _blobs_py(img, roi, r_px, polarity, min_contrast, k_noise, size_lim, step)
+    out = np.empty(4 * 32)
+    n = _RS.sb_blobs(u8.ctypes.data, u8.shape[0], u8.shape[1], u8.strides[0], *_rs_roi(u8, roi),
+                     float("nan") if not r_px else float(r_px), 1 if polarity > 0 else -1, float(min_contrast),
+                     float(k_noise), float(size_lim[0]), float(size_lim[1]), int(step), out.ctypes.data, 32)
+    return [tuple(float(v) for v in b) for b in out[:4 * min(n, 32)].reshape(-1, 4)]
+
+
+def _blobs_py(img, roi=None, r_px=None, polarity=1, min_contrast=10.0, k_noise=6.0, size_lim=(0.5, 1.7), step=2):
     """Round blobs brighter (polarity 1) or darker (-1) than their surroundings in img[roi] (x0, y0, x1, y1).
     Returns [(x, y, r, contrast)] in full-resolution pixels, best first (size closest to r_px, then contrast)."""
     H, W = img.shape
@@ -133,6 +184,16 @@ def _disc_score(sub, r):
 
 
 def disc_peaks(img, roi, r_px, min_score=12.0, n=3):
+    u8 = _rs_img(img) if RUST else None
+    if u8 is None:
+        return _disc_peaks_py(img, roi, r_px, min_score, n)
+    out = np.empty(4 * n)
+    k = _RS.sb_disc_peaks(u8.ctypes.data, u8.shape[0], u8.shape[1], u8.strides[0], *_rs_roi(u8, roi), float(r_px),
+                          float(min_score), int(n), out.ctypes.data)
+    return [tuple(float(v) for v in b) for b in out[:4 * k].reshape(-1, 4)]
+
+
+def _disc_peaks_py(img, roi, r_px, min_score=12.0, n=3):
     """Bright discs of radius ~r_px in img[roi], hand-tolerant (_disc_score): [(x, y, r_px, score)] best first, the centre
     sub-pixel from the score's peak at full resolution (not a centroid, which a touching hand would pull)."""
     H, W = img.shape
