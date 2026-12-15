@@ -916,7 +916,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                             t_keep = obs_b.kf.t; obs_b.kf.reset(); obs_b.kf.t = t_keep  # restart from two consistent detections
                             x = None
                     blind = a.recover and a.bounce and blind_since is not None
-                    off = x is None or np.hypot(*x[:2]) > BLADE_R - 0.5 * BALL_R
+                    off = x is not None and np.hypot(*x[:2]) > BLADE_R - 0.5 * BALL_R
                     rested = False
                     if a.bounce and x is not None:  # in the air above the blade, the ball may be outside the disc for a moment
                         hh, vhh = obs_b.height()
@@ -934,7 +934,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     elif blind and t - blind_since <= a.recover:  # blind: the blade back to level (0.2 rad/s at most), no policy
                         dq, _ = level_dq(kin_level, q_arm, quat, q[WAIST_IDX])
                         q_target = np.clip(q_target + np.clip(0.5 * dq, -0.004, 0.004), q_lo, q_hi)
-                    elif t - last_seen > LOST_AFTER_S or x is None or off or rested:
+                    elif t - last_seen > LOST_AFTER_S or off or rested:
                         if blind:
                             print(f"  not re-acquired within {a.recover:.1f} s", flush=True)
                         blind_since = None
@@ -950,6 +950,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         reacq_until = t_resume = None
                         if a.bounce:  # the predictor starts again from the next drop
                             obs_b.reset(); n_track, rest_wait, rest_run = 0, 0, 0
+                    elif x is None:
+                        pass  # the predictor restarting after a few rejected detections (33 ms at 90 fps): the arm holds (GB2)
                     else:
                         if a.bounce and a.tilt_adapt and x is not None:  # the ball's steady offset from the centre = the flat error
                             obs_b.g_corr = np.clip(obs_b.g_corr + a.tilt_adapt * PERIOD * np.asarray(x[:2]) / BLADE_R,
