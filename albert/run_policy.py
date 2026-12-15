@@ -435,6 +435,17 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             print(f"camera: {cam_src.name} {cam_src.width}x{cam_src.height} @ {cam_src.fps} fps, exposure {cam_src.exposure_us} us, "
                   f"gain {cam_src.gain}, baseline {1000 * cam_src.baseline:.1f} mm; capture time = exposure", flush=True)
 
+        from collections import deque
+        det_q = deque(maxlen=8)  # every detection, so the control loop can feed all of them to the predictor (Gemini: 90 fps)
+        n_extra = [0]
+
+        def older_detections(after, before):
+            """Detections captured strictly between two control steps' frames (the Gemini gives ~2 per 50 Hz step)."""
+            if after is None:
+                return []
+            with det_lock:
+                return [d for d in det_q if after < d[0] < before]
+
         def _detector():
             """Each new camera frame -> ball (u, w) on the blade, paired with the arm pose at its capture time."""
             last = None
@@ -466,6 +477,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 uw = res["uw"]
                 with det_lock:
                     det_out.update(res, t_cap=t_cap, frame=f, seen=uw is not None or res["z3"] is not None)
+                    det_q.append((t_cap, uw, res["R"], res.get("z3"), res.get("R3")))
                 det_timing.append((getattr(f, "sequence", 0), getattr(f, "timestamp_ns", 0), f.received_at, age_pick, getattr(f, "age_s", np.nan), time.time_ns()))
                 if rec:
                     rec.add(img, f.received_at, t_cap)
@@ -816,6 +828,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 fresh = (z3 is not None if (a.bounce and mode != "wait") else uw is not None) and t_cap != last_ft
                 new_frame = t_cap is not None and t_cap != last_logged
                 accepted = None
+                prev_ft = last_ft
                 if fresh:
                     last_ft = t_cap
                 if a.bounce:  # the 3D predictor advances with the blade's pose and motion (arm model + joint velocities)
@@ -890,6 +903,10 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 else:
                     if fresh and t_resume is not None and t_cap < t_resume:
                         fresh = False  # captured during a freeze: paired with a stale arm pose
+                    if fresh and not a.sim:  # the frames since the last step, in order, then the newest (not only the newest)
+                        for tc_, uw_, R_, z_, Rz_ in older_detections(prev_ft, t_cap):
+                            if (t_resume is None or tc_ >= t_resume) and (z_ if a.bounce else uw_) is not None:
+                                n_extra[0] += bool(obs_b.measure(tc_, z_, Rz_) if a.bounce else obs_b.measure(tc_, uw_, R_))
                     if fresh:  # gated: a detection far from the prediction is ignored
                         accepted = obs_b.measure(t_cap, z3, R3) if a.bounce else obs_b.measure(t_cap, uw, det_R)
                     if fresh and accepted:
@@ -1032,6 +1049,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt
             save_tilt_correction(a, obs_b.g_corr)
             print(f"tilt correction: u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg, saved for the next run")
+        if n_extra[0]:
+            print(f"predictor: {n_extra[0]} more frames used besides the newest at each step")
         if a.gemini and det_stats.get("stereo_h"):
             hh_ = 1000 * (np.array(det_stats["stereo_h"]) - BLADE_HT - BALL_R)
             print(f"stereo ball height vs the blade (arm model): median {np.median(hh_):+.1f} mm, p5 {np.percentile(hh_, 5):+.1f}, "
