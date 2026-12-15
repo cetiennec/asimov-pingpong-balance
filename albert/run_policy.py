@@ -599,7 +599,11 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 return out
             det, z3 = res["det"], res["z3"]
             h = float(b_R[:, 2] @ (z3 - b_c))  # height of the ball centre above the blade's mid-plane
-            out.update(det=det, air=h > BLADE_HT + BALL_R + 0.012)
+            # balancing: the ball is on the blade, whatever the stereo depth says. Its height from the stereo point and the arm
+            # model is off by 1-3 cm (calibration: 12 mm median, 32 max), and "in the air" dropped 0.6 s of a resting ball
+            # (G1_6, 2026-12-15). The height is kept for the end report.
+            det_stats.setdefault("stereo_h", []).append(h)
+            out.update(det=det, air=a.bounce and h > BLADE_HT + BALL_R + 0.012)
             if not out["air"]:
                 out["uw"], out["R"] = ball_on_blade_cov(cam, det[:2], hp, hR, b_c, b_R)
             if a.bounce:
@@ -1008,6 +1012,10 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt
             save_tilt_correction(a, obs_b.g_corr)
             print(f"tilt correction: u {np.degrees(obs_b.g_corr[0]):+.2f}, w {np.degrees(obs_b.g_corr[1]):+.2f} deg, saved for the next run")
+        if a.gemini and det_stats.get("stereo_h"):
+            hh_ = 1000 * (np.array(det_stats["stereo_h"]) - BLADE_HT - BALL_R)
+            print(f"stereo ball height vs the blade (arm model): median {np.median(hh_):+.1f} mm, p5 {np.percentile(hh_, 5):+.1f}, "
+                  f"p95 {np.percentile(hh_, 95):+.1f}; above +12 mm ('in the air'): {np.mean(hh_ > 12) * 100:.1f}% of detections")
         if a.bounce and rows:
             if a.refine:
                 print(f"detector: ball on the blade {det_stats['coarse_blade']}, in the air {det_stats['coarse_air']} frames; "
