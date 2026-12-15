@@ -78,9 +78,10 @@ class FrameRecorder:
                 return
             img, received_at, t_capture = item
             try:
-                small = img[::self.scale, ::self.scale, :3]
-                if small.ndim == 2:  # a grey image (the Gemini's infrared)
+                small = img[::self.scale, ::self.scale]
+                if small.ndim == 2:  # a grey image (the Gemini's infrared): sliced as 2-D first (crashed 2026-12-15)
                     small = np.repeat(small[:, :, None], 3, axis=2)
+                small = np.ascontiguousarray(small[:, :, :3], dtype=np.uint8)
                 h, w = small.shape[:2]
                 h, w = h - h % 2, w - w % 2  # yuv420p needs even sizes
                 if self.proc is None:
@@ -91,7 +92,7 @@ class FrameRecorder:
                 self.proc.stdin.write(small[:h, :w].tobytes())
                 self.rows.append([self.n_written, received_at, t_capture])
                 self.n_written += 1
-            except (BrokenPipeError, OSError) as exc:
+            except Exception as exc:  # the recording is optional: stop it, never raise in this thread
                 self.error = repr(exc)
                 return
 
