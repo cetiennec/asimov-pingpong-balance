@@ -2,12 +2,12 @@
  "width": 640,
  "height": 480,
  "params": [
-  -1.5229070844646624,
-  1.5229070844646624,
-  -0.9701988134854812,
-  0.12421291144370093,
-  0.025,
-  0.061470957976406226,
+  -1.2456159050536235,
+  1.463086493681064,
+  -1.1432699347558541,
+  0.13123620237199426,
+  0.00989926472640005,
+  0.037760088937750125,
   375.7944641113281
  ],
  "lens": {
@@ -23,10 +23,20 @@
    0.0
   ],
   "width": 640,
-  "height": 480
+  "height": 480,
+  "disp_offset": 4.865621608457198
  },
- "baseline_m": 0.05042,
- "camera": "Orbbec Gemini 335 CP0T2630007A, left infrared, 640x480 @ 90 fps",
- "source": "CAD seed: asimov-1 ASV1_700_04C_G335 (camera_pose.json, left IR, 25 deg down); not calibrated on Albert yet",
- "spot_err_mm": null
+ "baseline_m": 0.05041659927368164,
+ "camera": "Orbbec Gemini 335 CP0T2630007A, left infrared",
+ "source": "poses calibration_poses_gemini_20261215_163746.json",
+ "reproj_px": [
+  0.12221295077372922,
+  0.18920936752348624
+ ],
+ "spot_err_mm": 1.8052819339870065,
+ "stereo_err_mm": 11.646734330704502,
+ "poses_height_mm": [
+  -0.2666651654497556,
+  2.904815447200969
+ ]
 }
