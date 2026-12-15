@@ -516,7 +516,12 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             return x[:3] - x[3:] * L + 0.5 * np.array([0.0, 0.0, -9.81]) * L * L
 
         def air_hints():
-            """Bounce mode: the expected radius and pixel of the ball in the air (needed by the in-the-air search)."""
+            """Bounce mode: the expected radius and pixel of the ball in the air (needed by the in-the-air search). None once
+            the predictor has had no detection for 0.1 s: GB3's fallen ball was predicted 1.3 m away and the search, gated
+            around it, never saw the ball put back on the paddle."""
+            kf = obs_b.kf
+            if kf.t_acc is None or kf.t is None or kf.t - kf.t_acc > 0.1:
+                return {}
             P = ball_world_at_capture()
             if P is None:
                 return {}
