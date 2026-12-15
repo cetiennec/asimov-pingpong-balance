@@ -760,16 +760,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         # a freeze of the whole loop (G1_5_3, 2026-12-15: 206 ms, just after a nudge): the predictor ran on with the old blade
         # pose, rejected the good detections after it, and the ball counted as lost while still on the paddle. Now: no catch-up
         # burst, the predictor restarted from detections captured after the freeze, the pose held meanwhile.
-        t_wall_prev, t_resume, reacq_until, freezes, lt = None, None, None, [], []
-        import gc
-        gc.collect(); gc.freeze()  # the setup's objects out of the collector's way: a full collection is one suspect
-        gc_long = []
-        def _gc_cb(phase, info, _t=[0.0]):
-            if phase == "start":
-                _t[0] = time.monotonic()
-            elif time.monotonic() - _t[0] > 0.03:
-                gc_long.append((info.get("generation"), time.monotonic() - _t[0]))
-        gc.callbacks.append(_gc_cb)
+        t_wall_prev, t_resume, reacq_until, freezes = None, None, None, []
         # a C watchdog (runs without the GIL): a step not done within 100 ms -> every thread's stack into <log>_freeze_stacks.txt
         import faulthandler
         stacks_fh = None if a.sim else open(a.log.replace(".csv", "_freeze_stacks.txt"), "w")
@@ -783,21 +774,16 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 if k % 25 == 0 and os.path.exists(stop_file):  # touch STOP (e.g. over ssh): end now, hand back to balance
                     os.remove(stop_file); print("STOP file: ending the session", flush=True)
                     break
-                lt_prev, lt = lt, [time.monotonic()]  # where a step's time goes: state, ball, policy, send, log, sleep
                 if stacks_fh is not None:
                     faulthandler.dump_traceback_later(PERIOD + 0.08, file=stacks_fh)  # re-armed every step (16 us)
                 st = get_state()
-                lt.append(time.monotonic())
                 if not a.sim:
                     now_w = time.monotonic()
                     froze = k > 5 and now_w - t_wall_prev > PERIOD + FREEZE_S  # (the first steps start late)
                     if froze:
                         freezes.append((t, now_w - t_wall_prev))
                         tick = now_w  # no catch-up burst of steps
-                        seg = (np.diff(lt_prev + [lt[0]]) * 1000).round().astype(int) if len(lt_prev) == 6 else []
                         print(f"  control loop froze {1000 * (now_w - t_wall_prev):.0f} ms at t={t:.1f} s"
-                              + (" (last step, ms: state {}, ball {}, policy {}, send {}, log {}, sleep {}; this get_state {})".format(
-                                  *seg, round(1000 * (lt[1] - lt[0]))) if len(seg) == 6 else "")
                               + (": restarting the ball predictor" if mode == "balance" and not a.bounce else ""), flush=True)
                         if mode == "balance" and not a.bounce:
                             t_keep = obs_b.kf.t; obs_b.kf.reset(); obs_b.kf.t = t_keep  # restart from two consistent detections
@@ -817,7 +803,6 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 qd_arm = np.array([st.joints[i].vel or 0.0 for i in ARM_IDX]) / ARM_SIGN
                 quat = st.quat if st.quat is not None else (1, 0, 0, 0)  # IMU orientation (the body leans on the gantry)
                 uw, f, t_cap, det_R, z3, R3, det_px, det_air = ball_estimate()
-                lt.append(time.monotonic())
                 t_now = st.received_at  # the clock of the frames' capture times (monotonic on Albert, simulated time in sim)
                 if a.truth_ball:
                     uw, t_cap, det_R = robot.ball_truth(), t_now, None
@@ -974,9 +959,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         q_target = np.clip(q_target + act * ACTION_SCALE * step_scale, q_lo, q_hi)  # same rad/s at a slower loop
                 cmd = hold.copy(); cmd[ARM_IDX] = mjcf_to_fw(q_target)
                 cmd[NECK_YAW_IDX], cmd[NECK_PITCH_IDX] = neck
-                lt.append(time.monotonic())
                 robot.trajectory(cmd, **gains); last_cmd = cmd
-                lt.append(time.monotonic())
                 bh = (obs_b.height() or (np.nan, np.nan)) if a.bounce else None
                 rows.append([t, mode == "balance", *last_uw, *q_arm, *act, t_now, *(obs_b._R.T @ [0, 0, -1.0])[:2]]
                             + ([*bh, obs_b.target] + ([robot.ball_height_truth()[0]] if a.sim else []) + [*obs_b.g_corr] if a.bounce else [])
@@ -1012,7 +995,6 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         robot.sync_render()
                         frames.append((robot.rd.qpos.copy(), None if f is None else f.to_numpy()))
                 else:
-                    lt.append(time.monotonic())
                     tick += PERIOD
                     time.sleep(max(0.0, tick - time.monotonic()))
         except KeyboardInterrupt:
@@ -1033,17 +1015,14 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   f"detected {1000 * np.median(T[:, 4] - T[:, 3]):.1f} ms later"
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
-        gc.callbacks.remove(_gc_cb); gc.unfreeze()
         if stacks_fh is not None:
             faulthandler.cancel_dump_traceback_later(); stacks_fh.close()
             if os.path.getsize(stacks_fh.name):
                 print(f"thread stacks during the freeze(s): {stacks_fh.name}")
             else:
                 os.remove(stacks_fh.name)
-        if freezes or gc_long:
-            print(f"control loop froze {len(freezes)}x (" + ", ".join(f"{1000 * d:.0f} ms at {t_:.1f} s" for t_, d in freezes)
-                  + f"); garbage collections over 30 ms: {len(gc_long)}"
-                  + (" (" + ", ".join(f"gen {g_} {1000 * d:.0f} ms" for g_, d in gc_long[:5]) + ")" if gc_long else ""))
+        if freezes:
+            print(f"control loop froze {len(freezes)}x (" + ", ".join(f"{1000 * d:.0f} ms at {t_:.1f} s" for t_, d in freezes) + ")")
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total"
               + (f"; --recover: {n_blind} times blind, {n_recovered} re-acquired" if a.recover else ""))
         if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt

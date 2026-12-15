@@ -7,9 +7,8 @@ the ball, so slow shading and the paddle's own brightness drop out, thresholded 
 have about the expected size (from the camera model: f * BALL_R / depth) and be round. It works at half resolution, then
 re-centres at full resolution with the contrast as weight (sub-pixel centres: the disparity's precision is the depth's).
 
-In the right image only the same rows are searched (the pair is rectified), over the disparities of 0.15-1.0 m, and the match
-must agree with the left blob in size and with the depth the blob's size gives (within a factor ~1.7: a wrong pairing with
-another bright spot on the row is off in depth by tens of cm, reBot's 20 % failure mode).
+In the right image the ball's left patch is correlated along the same rows (the pair is rectified), over the disparities that
+agree with the depth the ball's size gives (match_right).
 
 At 0.45 m (f = 376 px, B = 50.4 mm): disparity 42 px; 0.3 px of centre noise -> 3 mm across, ~4 mm along the line of sight.
 """
@@ -150,31 +149,11 @@ def refine(img, blob, polarity=1):
     return (float((w * xs).sum() / tot), float((w * ys).sum() / tot), float(np.sqrt(sel.sum() / np.pi)), float(pk))
 
 
-def match_right(R_img, left, f, baseline, z_range=(0.15, 1.0), polarity=1, expect_d=None):
-    """The left blob (x, y, r, c) in the right image: same rows, disparity for z_range. Returns (x_right, r) or None."""
-    xl, yl, rl, _ = left
-    dmin, dmax = f * baseline / z_range[1], f * baseline / z_range[0]
-    roi = (xl - dmax - 2 * rl - 4, yl - 2 * rl - 4, xl - dmin + 2 * rl + 5, yl + 2 * rl + 5)
-    best, best_cost = None, np.inf
-    z_r = f * BALL_R / rl  # the depth the blob's size gives
-    for xr, yr, rr, _ in blobs(R_img, roi, r_px=rl, polarity=polarity, size_lim=(0.6, 1.5)):
-        d = xl - xr
-        if not dmin <= d <= dmax or abs(yr - yl) > max(2.0, 0.2 * rl):
-            continue
-        z_d = f * baseline / d
-        if not 0.6 < z_d / z_r < 1.7:
-            continue  # paired with another bright spot on the row: the depth disagrees with the ball's size
-        cost = abs(yr - yl) + 3.0 * abs(rr / rl - 1.0) * rl + (0.5 * abs(d - expect_d) if expect_d is not None else 0.0)
-        if cost < best_cost:
-            best, best_cost = (xr, rr), cost
-    return best
-
-
-def refine_xr(L, R, xl, yl, r, xr0, f, baseline, rows=1):
-    """The ball's x in the right image by normalised correlation of its left patch (a 1.6 r box) along the same rows, sub-pixel
-    (parabola), over the disparities from xr0 +-6 px and the ball's size (0.7-1.4x). A peak match can sit on another bright
-    spot of the row: on Albert's bright infrared paddle the disparity was off by up to 6 px (4 cm, 2026-12-15 poses).
-    Returns xr or None (no clear peak)."""
+def match_right(L, R, xl, yl, r, f, baseline, z_range=(0.15, 1.0), rows=1):
+    """The ball's x in the right image: normalised correlation of its left patch (a 1.6 r box) along the same rows (+-rows),
+    over the disparities of z_range that agree with the ball's size (0.6-1.7x), sub-pixel (parabola). A brightness-peak match
+    on Albert's bright infrared paddle was off by up to 6 px (4 cm); this one agreed with the arm model within 3 mm at 12
+    poses (2026-12-15). Returns xr or None (no clear match)."""
     h = int(np.ceil(1.6 * r)); xi, yi = int(round(xl)), int(round(yl))
     H, W = L.shape
     if xi - h < 0 or yi - h - rows < 0 or xi + h + 1 > W or yi + h + rows + 1 > H:
@@ -183,31 +162,29 @@ def refine_xr(L, R, xl, yl, r, xr0, f, baseline, rows=1):
     tpl = tpl - tpl.mean(); tn = float(np.sqrt((tpl * tpl).sum()))
     if tn < 1e-3:
         return None
-    d_size = baseline * r / BALL_R  # f B / (f R / r)
-    d_lo = int(np.floor(min(xl - xr0 - 6, 0.7 * d_size))); d_hi = int(np.ceil(max(xl - xr0 + 6, 1.4 * d_size)))
-    best = (-2.0, None, None)
+    d_size = baseline * r / BALL_R  # the disparity the ball's apparent size gives: f B / (f R / r)
+    d_lo = int(np.floor(max(f * baseline / z_range[1], 0.6 * d_size)))
+    d_hi = int(np.ceil(min(f * baseline / z_range[0], 1.7 * d_size)))
+    x_lo, x_hi = max(xi - d_hi - h, 0), min(xi - d_lo + h + 1, W)
+    if x_hi - x_lo < 2 * h + 3:
+        return None
+    best = (0.6, None, None)  # below 0.6: no clear match
     for dy in range(-rows, rows + 1):
-        y0 = yi + dy - h
-        x_lo, x_hi = max(xi - d_hi - h, 0), min(xi - d_lo + h + 1, W)
-        if x_hi - x_lo < 2 * h + 3:
-            continue
-        strip = R[y0:y0 + 2 * h + 1, x_lo:x_hi].astype(np.float32)
+        strip = R[yi + dy - h:yi + dy + h + 1, x_lo:x_hi].astype(np.float32)
         win = np.lib.stride_tricks.sliding_window_view(strip, tpl.shape)[0]  # (n, 2h+1, 2h+1)
         wm = win - win.mean(axis=(1, 2), keepdims=True)
         ncc = (wm * tpl).sum(axis=(1, 2)) / (np.sqrt((wm * wm).sum(axis=(1, 2))) * tn + 1e-6)
         k = int(np.argmax(ncc))
         if ncc[k] > best[0]:
-            best = (float(ncc[k]), ncc, k + x_lo + h)
-    score, ncc, xc = best
-    if ncc is None or score < 0.6:
+            best = (float(ncc[k]), ncc, k)
+    _, ncc, k = best
+    if ncc is None:
         return None
-    k = int(np.argmax(ncc))
     sub = 0.0
     if 0 < k < len(ncc) - 1:
         a, b, c = ncc[k - 1], ncc[k], ncc[k + 1]
-        den = a - 2 * b + c
-        sub = 0.5 * (a - c) / den if den < 0 else 0.0
-    return float(xc + sub + (xl - xi))  # the left patch was centred on the rounded pixel
+        sub = 0.5 * (a - c) / (a - 2 * b + c) if a - 2 * b + c < 0 else 0.0
+    return float(x_lo + h + k + sub + (xl - xi))  # the left patch was centred on the rounded pixel
 
 
 def _disc_score(sub, r):
@@ -264,26 +241,13 @@ def _disc_peaks_py(img, roi, r_px, min_score=12.0, n=3):
     return out
 
 
-def detect_disc(frame, cam, baseline, roi, r_px, expect=None, gate_px=None, z_range=(0.15, 1.0)):
-    """detect_stereo's hand-tolerant variant for a ball at rest (calibration: fingers may still touch it): disc_peaks in the
-    left image, then on the same rows of the right one, the score and depth agreeing. Returns the same dict (no z3) or None."""
-    lens = cam.lens
-    f = lens["fx"]
+def detect_disc(frame, cam, baseline, roi, r_px, expect=None, gate_px=None):
+    """detect_stereo for a ball at rest (calibration: fingers may still touch it): the left candidates from disc_peaks."""
     cands = disc_peaks(frame.L, roi, r_px)
     if expect is not None:
         cands = sorted((c for c in cands if gate_px is None or np.hypot(c[0] - expect[0], c[1] - expect[1]) <= gate_px),
                        key=lambda c: np.hypot(c[0] - expect[0], c[1] - expect[1]) - 2.0 * c[3])
-    dmin, dmax = f * baseline / z_range[1], f * baseline / z_range[0]
-    for xl, yl, _, sl in cands[:2]:
-        band = (xl - dmax - 2 * r_px, yl - 2 * r_px - 2, xl - dmin + 2 * r_px, yl + 2 * r_px + 3)
-        for xr, yr, _, sr in disc_peaks(frame.R, band, r_px):
-            d = xl - xr
-            if dmin <= d <= dmax and abs(yr - yl) <= 2.5 and 0.6 < sr / sl < 1.6 and 0.6 < (f * baseline / d) / (f * BALL_R / r_px) < 1.7:
-                xr = refine_xr(frame.L, frame.R, xl, yl, r_px, xr, f, baseline) or xr
-                p, C = triangulate(xl, yl, xr, lens, baseline)
-                if p is not None:
-                    return dict(det=(xl, yl, r_px), xr=xr, p_cam=p, C_cam=C, z3=None, R3=None)
-    return None
+    return _stereo(frame, cam, baseline, cands[:2])
 
 
 def triangulate(xl, yl, xr, lens, baseline, centre_px_std=CENTRE_PX_STD, calib_std=CALIB_STD):
@@ -302,30 +266,26 @@ def triangulate(xl, yl, xr, lens, baseline, centre_px_std=CENTRE_PX_STD, calib_s
     return p, C
 
 
-def detect_stereo(frame, cam, baseline, roi, r_px=None, expect=None, gate_px=None, polarity=1, head_pose=None, bg=None):
+def detect_stereo(frame, cam, baseline, roi, r_px=None, expect=None, gate_px=None, polarity=1, head_pose=None):
     """One GeminiFrame -> dict(det=(x, y, r) in the left image, xr, p_cam, C_cam, z3, R3 (world, if head_pose)) or None.
     cam: the left camera's CameraModel (pose in the head + lens). expect: the pixel where the predictor puts the ball; then
-    the nearest candidate within gate_px wins. bg: (L, R) of the same view without the ball (a still camera and scene):
-    the ball is searched in |frame - bg|, so it shows even on a background as bright as itself in infrared."""
-    L, R = frame.L, frame.R
-    if bg is not None:
-        L = np.abs(L.astype(np.float32) - bg[0]); R = np.abs(R.astype(np.float32) - bg[1]); polarity = 1
-    cands = blobs(L, roi, r_px=r_px, polarity=polarity)
+    the nearest candidate within gate_px wins."""
+    cands = blobs(frame.L, roi, r_px=r_px, polarity=polarity)
     if expect is not None and cands:
         dist = [np.hypot(b[0] - expect[0], b[1] - expect[1]) for b in cands]
-        order = np.argsort(dist)
-        cands = [cands[i] for i in order if gate_px is None or dist[i] <= gate_px]
+        cands = [cands[i] for i in np.argsort(dist) if gate_px is None or dist[i] <= gate_px]
+    return _stereo(frame, cam, baseline, cands[:3], head_pose)
+
+
+def _stereo(frame, cam, baseline, cands, head_pose=None):
+    """The first left candidate (x, y, r, score) matched in the right image, triangulated."""
     lens = cam.lens
-    for left in cands[:3]:
-        m = match_right(R, left, lens["fx"], baseline, polarity=polarity)
-        if m is None:
-            continue
-        if bg is None:  # the correlation needs the raw images
-            m = (refine_xr(frame.L, frame.R, left[0], left[1], left[2], m[0], lens["fx"], baseline) or m[0], m[1])
-        p, C = triangulate(left[0], left[1], m[0], lens, baseline)
+    for xl, yl, r, _ in cands:
+        xr = match_right(frame.L, frame.R, xl, yl, r, lens["fx"], baseline)
+        p, C = (None, None) if xr is None else triangulate(xl, yl, xr, lens, baseline)
         if p is None:
             continue
-        out = dict(det=left[:3], xr=m[0], p_cam=p, C_cam=C, z3=None, R3=None)
+        out = dict(det=(xl, yl, r), xr=xr, p_cam=p, C_cam=C, z3=None, R3=None)
         if head_pose is not None:
             hp, hR = head_pose
             Rc, t, _ = cam._cam()

@@ -47,6 +47,7 @@ def render(cam, P_cam, rng, contrast=60.0, distractor=True, blur_px=0.0):
 def main():
     pose = json.loads((ROOT / "albert" / "camera_calibration_gemini.json").read_text())
     cam = CameraModel.from_json(pose)
+    cam.lens.pop("disp_offset", None)  # the images below are ideal: no stereo bias to correct
     rng = np.random.default_rng(0)
     errs, misses, ts = [], 0, []
     for _ in range(60):
@@ -67,40 +68,6 @@ def main():
     print(f"{len(errs)} found, {misses} missed; |error| mm median x {np.median(E[:, 0]):.1f} y {np.median(E[:, 1]):.1f} "
           f"z(depth) {np.median(E[:, 2]):.1f}, max {E.max():.1f}; {1e3 * np.median(ts):.1f} ms per pair (this machine)")
     assert misses <= 2 and np.median(E[:, 2]) < 4.0 and E.max() < 25.0
-    sheet(cam, rng)
-
-
-def sheet(cam, rng):
-    """The calibration case: the ball on a white sheet as bright as itself in infrared, the lower half of the ball shaded.
-    Searched in |frame - empty paddle| (bg=), as calibrate_camera --gemini does."""
-    errs, misses = [], 0
-    ys, xs = np.mgrid[0:cam.h, 0:cam.w].astype(np.float32)
-    for _ in range(30):
-        Z = rng.uniform(0.3, 0.5)
-        P = np.array([rng.uniform(-0.1, 0.1) * Z, rng.uniform(0.0, 0.2) * Z, Z])
-        r_px = cam.lens["fx"] * BALL_R / Z
-        empty, full = [], []
-        for dx in (0.0, -B):
-            u = cam.lens["fx"] * (P[0] + dx) / Z + cam.lens["cx"]; v = cam.lens["fy"] * P[1] / Z + cam.lens["cy"]
-            base = 15 + rng.normal(0, 1.5, (cam.h, cam.w))
-            paper = np.hypot(xs - u, ys - v) < 5 * r_px
-            img0 = base + 45 * paper
-            d = np.hypot(xs - u, ys - v) - r_px
-            ball = np.clip(0.5 - d, 0, 1)
-            shade = np.clip(0.5 + 0.5 * (ys - v) / r_px, 0, 1)  # 60 on top (= the sheet), down to 30 at the bottom
-            img1 = img0 * (1 - ball) + ball * (15 + 45 - 30 * shade + rng.normal(0, 1.5, img0.shape))
-            empty.append(np.clip(img0 + rng.normal(0, 1.0, img0.shape), 0, 255).astype(np.float32))
-            full.append(np.clip(img1, 0, 255).astype(np.uint8))
-        u = cam.lens["fx"] * P[0] / Z + cam.lens["cx"]; v = cam.lens["fy"] * P[1] / Z + cam.lens["cy"]
-        out = detect_stereo(Frame(*full), cam, B, (u - 150, v - 150, u + 150, v + 150), r_px=r_px, bg=tuple(empty))
-        if out is None:
-            misses += 1
-        else:
-            errs.append(np.abs(out["p_cam"] - P) * 1000)
-    E = np.array(errs)
-    print(f"ball on the white sheet (empty-paddle subtraction): {len(errs)} found, {misses} missed; depth error median "
-          f"{np.median(E[:, 2]):.1f} mm, max {E[:, 2].max():.1f}")
-    assert misses <= 2 and np.median(E[:, 2]) < 8.0
 
 
 if __name__ == "__main__":

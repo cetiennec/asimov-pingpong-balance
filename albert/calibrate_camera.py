@@ -72,41 +72,10 @@ def snapshot(robot, kin, ball, sim_spot=None, hold=None, gem=None):
             snapshot.misses = getattr(snapshot, "misses", 0) + 1
             _save_miss(f, gem, miss, snapshot.misses)
         return None, f
-    if gem is not None and sim_spot is None:
-        det = (*det, _head_camera_ball(robot, ball, t_ask))
     s = robot.get_state()
     q = np.array(s.joint_pos)
     kin.update(fw_to_mjcf(q[ARM_IDX]), waist=q[WAIST_IDX], neck_yaw=q[NECK_YAW_IDX], neck_pitch=q[NECK_PITCH_IDX], base_quat=s.quat)
     return (np.array(det[:2]), kin.head_pose(), kin.blade_frame(), det), f
-
-
-def _head_camera_ball(robot, ball, t_ask):
-    """--gemini: the same ball in the head camera (still on Edge's direct feed), to compare the two calibrations. (x, y, r)
-    or None (no feed, or the paddle out of its view with the head aimed for the Gemini)."""
-    try:
-        if not robot.has("camera"):
-            _HEAD["why"] = "no head-camera feed on Edge"
-            return None
-        f = None
-        for _ in range(10):
-            g = robot.camera.latest()
-            if g is not None and g.received_at > t_ask + 0.3:
-                f = g
-                d = detect(f.to_numpy(), ball)
-                if d is not None:
-                    return tuple(float(v) for v in d[:3])
-            time.sleep(0.05)
-        _HEAD["why"] = "no new head-camera frame" if f is None else "ball not found in the head image"
-        if f is not None and not _HEAD.get("saved"):  # one look at what it sees, to tell out-of-view from a bad threshold
-            import imageio
-            out = ROOT.parent / "logs" / "calibration_view_head.png"; out.parent.mkdir(exist_ok=True)
-            imageio.imwrite(out, debug_image(f.to_numpy(), ball)); _HEAD["saved"] = str(out)
-    except Exception as e:  # the comparison is optional: never lose a Gemini spot over it
-        _HEAD["why"] = f"error: {e}"
-    return None
-
-
-_HEAD = {}  # why the head camera missed the last spot, and where its view was saved
 
 
 def _detect_gemini(robot, kin, f, gcam, seed, polarity, miss=None):
@@ -315,7 +284,7 @@ def _calibrate(a, robot, kin, ball, start, hold):
             run_poses(a, robot, kin, ball, hold)
             hand_back(robot)
             return
-        samples, truth, last, stereo, head_px = [], [], None, [], []
+        samples, truth, last, stereo = [], [], None, []
         for k, (u, w) in enumerate(SPOTS, 1):  # k: the number printed next to the spot on the sheet (spots_template)
             print(f"spot {k} of {len(SPOTS)} (u={100*u:+.0f} cm, w={100*w:+.0f} cm): ball on spot {k}")
             snap, last = snapshot(robot, kin, ball, sim_spot=(u, w) if a.sim else None, hold=hold, gem=a.gem)
@@ -323,7 +292,7 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 print("  ball not detected: skipped"); continue
             px, (hp, hR), (bc, bR), det = snap
             if a.gem:
-                stereo.append(np.asarray(det[3])); head_px.append(det[4] if len(det) > 4 else None)
+                stereo.append(np.asarray(det[3]))
                 print(f"  found at ({px[0]:.1f}, {px[1]:.1f}) px, radius {det[2]:.1f} px, {100 * det[3][2]:.1f} cm from the camera")
             P = bc + bR @ np.array([u, w, 0.005 + 0.020])
             samples.append((px, P, hp, hR)); truth.append((u, w, bc, bR, hp, hR))
@@ -332,7 +301,7 @@ def _calibrate(a, robot, kin, ball, start, hold):
                      + ("logs/calibration_mask_gemini.png and logs/calib_gemini_miss_*.npz)" if a.gem else "calibration_mask.png)"))
         frame = last.to_numpy() if last is not None else None
         if a.gem:
-            _finish_gemini(a, samples, truth, stereo, frame, head_px)
+            _finish_gemini(a, samples, truth, stereo, frame)
             hand_back(robot)
             return
         # every spot, so a fit can be redone without the robot: python -m albert.calibrate_camera --refit <file>
@@ -357,18 +326,15 @@ def _calibrate(a, robot, kin, ball, start, hold):
         hand_back(robot)  # the legs stay in the stance until Menlo's controller takes over
 
 
-def _finish_gemini(a, samples, truth, stereo, frame, head_px=None):
-    """--gemini: fit the left camera's pose (lens known), check it against the stereo positions, write the calibration;
-    then compare with the head camera, which saw the same spots (_compare_head_camera)."""
-    head_px = head_px or [None] * len(samples)
+def _finish_gemini(a, samples, truth, stereo, frame):
+    """--gemini: fit the left camera's pose (lens known), check it against the stereo positions, write the calibration."""
     from albert.gemini_camera import CALIB_FILE_GEMINI
     gcam, seed = a.gem[:2]
     spots_file = ROOT / f"calibration_spots_gemini_{time.strftime('%Y%m%d_%H%M%S')}.json"
     spots_file.write_text(json.dumps(dict(width=gcam.width, height=gcam.height, spots=[
         dict(u=u, w=w, px=np.asarray(px).tolist(), P=np.asarray(P).tolist(), hp=np.asarray(hp).tolist(), hR=np.asarray(hR).tolist(),
-             bc=np.asarray(bc).tolist(), bR=np.asarray(bR).tolist(), p_cam=np.asarray(pc).tolist(),
-             px_head=None if hx is None else list(hx))
-        for (px, P, _, _), (u, w, bc, bR, hp, hR), pc, hx in zip(samples, truth, stereo, head_px)])))
+             bc=np.asarray(bc).tolist(), bR=np.asarray(bR).tolist(), p_cam=np.asarray(pc).tolist())
+        for (px, P, _, _), (u, w, bc, bR, hp, hR), pc in zip(samples, truth, stereo)])))
     print(f"  spots saved to {spots_file}")
     cam, mean_px, max_px, errs, kept, kept_truth = robust_fit(gcam.width, gcam.height, samples, truth, lens=gcam.lens(),
                                                               params0=seed.p)
@@ -389,49 +355,10 @@ def _finish_gemini(a, samples, truth, stereo, frame, head_px=None):
                                    source=f"spots {spots_file.name}", reproj_px=[mean_px, max_px], spot_err_mm=float(np.mean(errs)),
                                    stereo_err_mm=float(np.median(d3))), indent=1))
     print(f"  -> {out}" + ("" if ok else " (rejected: was the ball resting, hands away, on the right spots?)"))
-    _compare_head_camera(samples, truth, stereo, head_px, cam)
     if frame is not None:
         import imageio
         from albert.gemini_camera import stretch
         imageio.imwrite(ROOT / "calibration_mask_gemini.png", stretch(frame))
-
-
-def _compare_head_camera(samples, truth, stereo, head_px, gem_cam):
-    """The head camera on the same spots: its current calibration's error on the blade, a refit (printed, not written: run
-    calibrate_camera without --gemini for that), and where the Gemini's stereo points land in its image."""
-    idx = [i for i, h in enumerate(head_px) if h is not None]
-    if not CALIB_FILE.exists():
-        return
-    print(f"head camera: ball seen at {len(idx)} of {len(samples)} spots")
-    if len(idx) < 3:
-        if _HEAD:
-            print(f"  last miss: {_HEAD.get('why')}" + (f"; its view in {_HEAD['saved']}" if _HEAD.get("saved") else ""))
-        return
-    calib = json.loads(CALIB_FILE.read_text())
-    hc = CameraModel.from_json(calib)
-    errs, reproj = [], []
-    Rg, tg, _ = gem_cam._cam()
-    for i in idx:
-        u, w, bc, bR, hp, hR = truth[i]
-        est = hc.ball_on_blade(head_px[i], hp, hR, bc, bR)
-        errs.append(np.hypot(est[0] - u, est[1] - w) * 1000 if est is not None else np.nan)
-        z_world = hp + hR @ (tg + Rg @ stereo[i])  # the Gemini's stereo point -> the head camera's image
-        px, depth = hc.project(z_world, hp, hR)
-        if px is not None and depth > 0:
-            reproj.append(np.hypot(px[0] - head_px[i][0], px[1] - head_px[i][1]))
-    print(f"  its calibration ({calib.get('source', CALIB_FILE.name)}): on the blade {np.nanmean(errs):.1f} mm mean, "
-          f"{np.nanmax(errs):.1f} mm max")
-    if reproj:
-        print(f"  the Gemini's stereo points in its image: {np.median(reproj):.1f} px median off, {np.max(reproj):.1f} max "
-              f"(ball radius ~{np.median([head_px[i][2] for i in idx]):.0f} px)")
-    if len(idx) >= 5:
-        hs = [(np.array(head_px[i][:2]), samples[i][1], samples[i][2], samples[i][3]) for i in idx]
-        ht = [truth[i] for i in idx]
-        ref, mpx, _, e2, _, _ = robust_fit(hc.w, hc.h, hs, ht, min_keep=min(5, len(idx)), lens=load_lens(), params0=hc.p)
-        Rh0, th0, _ = hc._cam(); Rh1, th1, _ = ref._cam()
-        dang = np.degrees(np.arccos(np.clip((np.trace(Rh0.T @ Rh1) - 1) / 2, -1, 1)))
-        print(f"  refit on these spots: {np.mean(e2):.1f} mm mean on the blade, {mpx:.1f} px; it moves {dang:.1f} deg, "
-              f"{1000 * np.linalg.norm(th1 - th0):.0f} mm from its calibration (not written)")
 
 
 if __name__ == "__main__":
