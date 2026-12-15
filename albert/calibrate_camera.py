@@ -85,17 +85,28 @@ def _head_camera_ball(robot, ball, t_ask):
     or None (no feed, or the paddle out of its view with the head aimed for the Gemini)."""
     try:
         if not robot.has("camera"):
+            _HEAD["why"] = "no head-camera feed on Edge"
             return None
+        f = None
         for _ in range(10):
-            f = robot.camera.latest()
-            if f is not None and f.received_at > t_ask + 0.3:
+            g = robot.camera.latest()
+            if g is not None and g.received_at > t_ask + 0.3:
+                f = g
                 d = detect(f.to_numpy(), ball)
                 if d is not None:
                     return tuple(float(v) for v in d[:3])
             time.sleep(0.05)
+        _HEAD["why"] = "no new head-camera frame" if f is None else "ball not found in the head image"
+        if f is not None and not _HEAD.get("saved"):  # one look at what it sees, to tell out-of-view from a bad threshold
+            import imageio
+            out = ROOT.parent / "logs" / "calibration_view_head.png"; out.parent.mkdir(exist_ok=True)
+            imageio.imwrite(out, debug_image(f.to_numpy(), ball)); _HEAD["saved"] = str(out)
     except Exception as e:  # the comparison is optional: never lose a Gemini spot over it
-        print(f"  (head camera: {e})")
+        _HEAD["why"] = f"error: {e}"
     return None
+
+
+_HEAD = {}  # why the head camera missed the last spot, and where its view was saved
 
 
 def _detect_gemini(robot, kin, f, gcam, seed, polarity, miss=None):
@@ -298,8 +309,8 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 print(f"  head-camera view saved to {ROOT / 'calibration_view.png'} (blue = paddle found)")
             level = None
         samples, truth, last, stereo, head_px = [], [], None, [], []
-        for u, w in SPOTS:
-            print(f"spot u={100*u:+.0f} cm, w={100*w:+.0f} cm")
+        for k, (u, w) in enumerate(SPOTS, 1):  # k: the number printed next to the spot on the sheet (spots_template)
+            print(f"spot {k} of {len(SPOTS)} (u={100*u:+.0f} cm, w={100*w:+.0f} cm): ball on spot {k}")
             snap, last = snapshot(robot, kin, ball, sim_spot=(u, w) if a.sim else None, hold=hold, gem=a.gem)
             if snap is None:
                 print("  ball not detected: skipped"); continue
@@ -386,6 +397,8 @@ def _compare_head_camera(samples, truth, stereo, head_px, gem_cam):
         return
     print(f"head camera: ball seen at {len(idx)} of {len(samples)} spots")
     if len(idx) < 3:
+        if _HEAD:
+            print(f"  last miss: {_HEAD.get('why')}" + (f"; its view in {_HEAD['saved']}" if _HEAD.get("saved") else ""))
         return
     calib = json.loads(CALIB_FILE.read_text())
     hc = CameraModel.from_json(calib)
