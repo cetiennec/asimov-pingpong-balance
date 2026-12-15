@@ -758,6 +758,9 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
             elif time.monotonic() - _t[0] > 0.03:
                 gc_long.append((info.get("generation"), time.monotonic() - _t[0]))
         gc.callbacks.append(_gc_cb)
+        # a C watchdog (runs without the GIL): a step not done within 100 ms -> every thread's stack into <log>_freeze_stacks.txt
+        import faulthandler
+        stacks_fh = None if a.sim else open(a.log.replace(".csv", "_freeze_stacks.txt"), "w")
         print("WAIT: arm at the home pose; put the ball on the paddle (Ctrl+C to end)")
         try:
             stop_file = os.path.join(os.getcwd(), "STOP")
@@ -769,6 +772,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     os.remove(stop_file); print("STOP file: ending the session", flush=True)
                     break
                 lt_prev, lt = lt, [time.monotonic()]  # where a step's time goes: state, ball, policy, send, log, sleep
+                if stacks_fh is not None:
+                    faulthandler.dump_traceback_later(PERIOD + 0.08, file=stacks_fh)  # re-armed every step (16 us)
                 st = get_state()
                 lt.append(time.monotonic())
                 if not a.sim:
@@ -1012,6 +1017,12 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
         gc.callbacks.remove(_gc_cb); gc.unfreeze()
+        if stacks_fh is not None:
+            faulthandler.cancel_dump_traceback_later(); stacks_fh.close()
+            if os.path.getsize(stacks_fh.name):
+                print(f"thread stacks during the freeze(s): {stacks_fh.name}")
+            else:
+                os.remove(stacks_fh.name)
         if freezes or gc_long:
             print(f"control loop froze {len(freezes)}x (" + ", ".join(f"{1000 * d:.0f} ms at {t_:.1f} s" for t_, d in freezes)
                   + f"); garbage collections over 30 ms: {len(gc_long)}"
