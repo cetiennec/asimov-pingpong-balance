@@ -37,6 +37,7 @@ for _v in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 
 import argparse
 import os
+import shutil
 import bisect
 import csv
 import json
@@ -337,7 +338,11 @@ def main():
 
 def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_lo, q_hi, frames, rows, frame_rows, save_logs):
     dbg = []
-    with robot, (robot.record(a.log.replace(".csv", ".jsonl")) if not a.sim else robot.record(None)), BalanceOnExit(robot):
+    # the robot recording (~1.5 MB/s) goes to RAM during the run, moved next to the other logs at the end: on the SD card, a
+    # write blocked 120-280 ms once per run under the SDK's lock, freezing the control loop and the state stream (GB2, 2026-12-15)
+    jsonl = a.log.replace(".csv", ".jsonl")
+    jsonl_ram = None if a.sim else os.path.join("/dev/shm", os.path.basename(jsonl)) if os.path.isdir("/dev/shm") else jsonl
+    with robot, robot.record(jsonl_ram), BalanceOnExit(robot):
         s = robot.get_state(); guard(s)
         if not (a.stance and getattr(s.mode, "name", "") in ("MOVE", "STAND")):
             take_joints(robot)
@@ -1056,6 +1061,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
 
     if rec:
         print(rec.close(), flush=True)
+    if jsonl_ram and jsonl_ram != jsonl and os.path.exists(jsonl_ram):
+        shutil.move(jsonl_ram, jsonl)
     if not a.sim and a.debug_video and dbg:
         import imageio
         from PIL import Image, ImageDraw
