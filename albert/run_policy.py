@@ -16,7 +16,7 @@ to its starting pose and Albert is handed to Menlo's balance controller (balance
 
 Bounce mode (--bounce LO HI, gantry only, docs/bounce.md): DROP the ball onto the paddle centre from ~5 cm (the policy cannot
 launch a ball at rest: in sim the 11-22 arm brakes slower than gravity); once the 3D predictor tracks it bouncing over the
-blade, the bounce policy (43 inputs, outputs/albert_bounce_v2) keeps it bouncing to a target apex drawn in [LO, HI] m per
+blade, the bounce policy (43 inputs, outputs/albert_bounce_v9) keeps it bouncing to a target apex drawn in [LO, HI] m per
 catch. A ball that comes to rest for 1 s ends the catch (drop it again). The
 detector also searches the column above the blade (a ball in the air has the room behind it, not the red rubber); each
 detection becomes a 3D ball centre (pixel centre -> ray, apparent radius -> distance, the radius scale calibrated while the
@@ -58,7 +58,7 @@ from asimov_pp.ppo import load_policy
 LOST_AFTER_S = 0.5
 FREEZE_S = 0.06    # a control step this much later than planned: the loop froze (once a run, 120-210 ms, 2026-12-15)
 REACQ_S = 0.4      # after a freeze: this long to restart the predictor from fresh detections before the ball counts as lost
-BOUNCE_CKPTS = ("outputs/albert_bounce_v2/best.pt", "outputs/albert_bounce/best.pt")  # the first that exists
+BOUNCE_CKPTS = ("outputs/albert_bounce_v9/best.pt", "outputs/albert_bounce_v2/best.pt")  # the first that exists
 REST_FRAMES = 6  # bounce mode: the radius scale is measured on a ball seen at the same pixel (< 2 px) for this many frames
 AIR_HEIGHT = 0.25  # bounce mode: the detector searches up to this far above the blade (m)
 
@@ -110,7 +110,7 @@ def main():
     graceful_signals()
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", default=None,
-                   help="policy (default: outputs/albert_v3_final/best.pt; with --bounce: outputs/albert_bounce_v2/best.pt)")
+                   help="policy (default: outputs/albert_v3_final/best.pt; with --bounce: outputs/albert_bounce_v9/best.pt)")
     p.add_argument("--no-refine", dest="refine", action="store_false",
                    help="bounce mode: keep the 1/4-resolution blob's centre and radius (default: refined on the ball's silhouette "
                         "at full resolution, ball_camera.refine_ball; sim: 3D detection error 25-45 -> 2-5 mm)")
