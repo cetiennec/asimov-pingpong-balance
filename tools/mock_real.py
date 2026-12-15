@@ -61,14 +61,22 @@ def main():
                 orig_sj(*a_, **k_); STATE["held"] = True
             r.set_joints = sj
             def traj2(pos, **k):
-                STATE["held"] = False; STATE["streamed_at"] = time.monotonic(); traj(pos, **k)
+                STATE["held"] = False; STATE["streamed_at"] = time.monotonic(); STATE["last"] = (pos, k); traj(pos, **k)
             r.trajectory = traj2
             # MOCK_STALL="start,duration" (simulated s): the state stops updating, as in a Wi-Fi stall
             import os
             stall = [float(x) for x in os.environ.get("MOCK_STALL", "").split(",") if x]
             orig_gs = r.get_state
             frozen = {}
+            # MOCK_FREEZE="start,duration" (simulated s): the control loop freezes once (as on Albert, 2026-12-15): no step runs
+            # for that long while the world (ball, arm holding its last setpoint) moves on
+            freeze = [float(x) for x in os.environ.get("MOCK_FREEZE", "").split(",") if x]
             def gs():
+                if freeze and r.t >= freeze[0] and STATE.get("last"):
+                    pos, k_ = STATE["last"]; t_end = r.t + freeze[1]; freeze.clear()
+                    time.sleep(t_end - r.t)
+                    while r.t < t_end:
+                        orig(pos, **k_)
                 st_ = orig_gs()
                 if stall and stall[0] <= r.t < stall[0] + stall[1]:
                     if "st" not in frozen:

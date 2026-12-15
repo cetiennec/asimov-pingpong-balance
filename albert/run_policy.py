@@ -55,6 +55,8 @@ from asimov_pp.model import ARM_JOINTS, BLADE_HT, BLADE_R, BALL_R
 from asimov_pp.ppo import load_policy
 
 LOST_AFTER_S = 0.5
+FREEZE_S = 0.06    # a control step this much later than planned: the loop froze (once a run, 120-210 ms, 2026-12-15)
+REACQ_S = 0.4      # after a freeze: this long to restart the predictor from fresh detections before the ball counts as lost
 BOUNCE_CKPTS = ("outputs/albert_bounce_v2/best.pt", "outputs/albert_bounce/best.pt")  # the first that exists
 REST_FRAMES = 6  # bounce mode: the radius scale is measured on a ball seen at the same pixel (< 2 px) for this many frames
 AIR_HEIGHT = 0.25  # bounce mode: the detector searches up to this far above the blade (m)
@@ -739,6 +741,19 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         reason = "time up"
         tick = time.monotonic()
         stall, last_cmd = 0, hold.copy()
+        # a freeze of the whole loop (G1_5_3, 2026-12-15: 206 ms, just after a nudge): the predictor ran on with the old blade
+        # pose, rejected the good detections after it, and the ball counted as lost while still on the paddle. Now: no catch-up
+        # burst, the predictor restarted from detections captured after the freeze, the pose held meanwhile.
+        t_wall_prev, t_resume, reacq_until, freezes = None, None, None, []
+        import gc
+        gc.collect(); gc.freeze()  # the setup's objects out of the collector's way: a full collection is one suspect
+        gc_long = []
+        def _gc_cb(phase, info, _t=[0.0]):
+            if phase == "start":
+                _t[0] = time.monotonic()
+            elif time.monotonic() - _t[0] > 0.03:
+                gc_long.append((info.get("generation"), time.monotonic() - _t[0]))
+        gc.callbacks.append(_gc_cb)
         print("WAIT: arm at the home pose; put the ball on the paddle (Ctrl+C to end)")
         try:
             stop_file = os.path.join(os.getcwd(), "STOP")
@@ -750,6 +765,18 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                     os.remove(stop_file); print("STOP file: ending the session", flush=True)
                     break
                 st = get_state()
+                if not a.sim:
+                    now_w = time.monotonic()
+                    froze = k > 5 and now_w - t_wall_prev > PERIOD + FREEZE_S  # (the first steps start late)
+                    if froze:
+                        freezes.append((t, now_w - t_wall_prev))
+                        tick = now_w  # no catch-up burst of steps
+                        print(f"  control loop froze {1000 * (now_w - t_wall_prev):.0f} ms at t={t:.1f} s"
+                              + (": restarting the ball predictor" if mode == "balance" and not a.bounce else ""), flush=True)
+                        if mode == "balance" and not a.bounce:
+                            t_keep = obs_b.kf.t; obs_b.kf.reset(); obs_b.kf.t = t_keep  # restart from two consistent detections
+                            t_resume, reacq_until = st.received_at, t + REACQ_S
+                    t_wall_prev = now_w
                 if not a.sim and state_age(st) > STALL_S:  # Wi-Fi stall: re-send the last setpoint, compute nothing from old data
                     if not stall:
                         print(f"  link stall at t={t:.1f} s: holding the pose", flush=True)
@@ -846,6 +873,8 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         obs_b.tick(t_now, q_arm, quat, q[WAIST_IDX])
                         print(f"BALANCE #{n_catch} at t={t:.1f} s (ball at u={100*last_uw[0]:+.1f}, w={100*last_uw[1]:+.1f} cm)")
                 else:
+                    if fresh and t_resume is not None and t_cap < t_resume:
+                        fresh = False  # captured during a freeze: paired with a stale arm pose
                     if fresh:  # gated: a detection far from the prediction is ignored
                         accepted = obs_b.measure(t_cap, z3, R3) if a.bounce else obs_b.measure(t_cap, uw, det_R)
                     if fresh and accepted:
@@ -872,7 +901,15 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         off = (off and hh < 0.02) or hh < -0.03 or hh > 0.4
                         rest_run = rest_run + 1 if (hh < 0.005 and abs(vhh) < 0.2) else 0
                         rested = rest_run >= 50  # at rest for 1 s: the policy cannot launch it again
-                    if blind and t - blind_since <= a.recover:  # blind: the blade back to level (0.2 rad/s at most), no policy
+                    if reacq_until is not None and x is not None:
+                        print(f"  ball re-acquired {1000 * (t - reacq_until + REACQ_S):.0f} ms after the freeze", flush=True)
+                        reacq_until = t_resume = None
+                        obs_b.hist[:] = 0.0; act_prev = np.zeros(5)
+                        if a.controller == "mpc":
+                            policy.reset(q_target=q_target, pull_to=q_home)
+                    if reacq_until is not None and t < reacq_until:
+                        pass  # restarting the predictor: the arm holds its targets
+                    elif blind and t - blind_since <= a.recover:  # blind: the blade back to level (0.2 rad/s at most), no policy
                         dq, _ = level_dq(kin_level, q_arm, quat, q[WAIST_IDX])
                         q_target = np.clip(q_target + np.clip(0.5 * dq, -0.004, 0.004), q_lo, q_hi)
                     elif t - last_seen > LOST_AFTER_S or x is None or off or rested:
@@ -888,6 +925,7 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                         if a.bounce and a.tilt_adapt:
                             save_tilt_correction(a, obs_b.g_corr)
                         mode, recent, t_rearm = "wait", [], t + 0.5
+                        reacq_until = t_resume = None
                         if a.bounce:  # the predictor starts again from the next drop
                             obs_b.reset(); n_track, rest_wait, rest_run = 0, 0, 0
                     else:
@@ -960,6 +998,11 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   f"detected {1000 * np.median(T[:, 4] - T[:, 3]):.1f} ms later"
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
+        gc.callbacks.remove(_gc_cb); gc.unfreeze()
+        if freezes or gc_long:
+            print(f"control loop froze {len(freezes)}x (" + ", ".join(f"{1000 * d:.0f} ms at {t_:.1f} s" for t_, d in freezes)
+                  + f"); garbage collections over 30 ms: {len(gc_long)}"
+                  + (" (" + ", ".join(f"gen {g_} {1000 * d:.0f} ms" for g_, d in gc_long[:5]) + ")" if gc_long else ""))
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total"
               + (f"; --recover: {n_blind} times blind, {n_recovered} re-acquired" if a.recover else ""))
         if a.bounce and a.tilt_adapt:  # the run may end mid-catch: keep what it learnt
