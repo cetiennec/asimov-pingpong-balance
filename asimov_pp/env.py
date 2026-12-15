@@ -192,6 +192,21 @@ def walk_clip():
     return _CLIP
 
 
+def level_step(frame, q):
+    """The joint change that turns the blade's normal to vertical while keeping its centre: damped least squares on the
+    Jacobian of frame(q) -> (centre, R) (R's third column: the normal). Returns (dq, the blade's tilt in degrees)."""
+    c0, R0 = (np.array(v) for v in frame(q))
+    n = R0[:, 2]
+    J_n, J_c, eps = np.zeros((3, 5)), np.zeros((3, 5)), 1e-4
+    for j in range(5):
+        dq = np.zeros(5); dq[j] = eps
+        c1, R1 = frame(q + dq)
+        J_n[:, j], J_c[:, j] = (R1[:, 2] - n) / eps, (c1 - c0) / eps
+    A = np.vstack([J_n, 3.0 * J_c, 0.05 * np.eye(5)])
+    b = np.r_[np.array([0.0, 0.0, 1.0]) - n, np.zeros(3), np.zeros(5)]
+    return np.linalg.lstsq(A, b, rcond=None)[0], float(np.degrees(np.arccos(np.clip(n[2], -1, 1))))
+
+
 def quat_mul(a, b):
     out = np.empty(4); mujoco.mju_mulQuat(out, a, b); return out
 
@@ -441,6 +456,15 @@ class BalanceEnv:
         mujoco.mj_setConst(m, self.d)
 
     # ------------------------------------------------------------------ blade / ball geometry
+    def _levelled(self, q, iters=3):
+        def frame(qq):
+            self.d.qpos[self.q_adr] = qq
+            mujoco.mj_kinematics(self.m, self.d)
+            return self.blade_frame()
+        for _ in range(iters):
+            q = np.clip(q + level_step(frame, q)[0], self.q_lo, self.q_hi)
+        return q
+
     def blade_frame(self):
         d = self.d
         c = d.geom_xpos[self.blade_geom]
@@ -466,7 +490,11 @@ class BalanceEnv:
         mujoco.mj_resetData(m, d)
         self._bp, self._bq, self._bw = self._base_trajectory(T.max_steps + 2)
         self._set_base(0)
-        q0 = self.home_q + r.uniform(-0.03, 0.03, 5)
+        # Albert levels its blade for its lean before each catch (run_policy), so the arm starts, and is pulled back to, the
+        # home pose levelled for this episode's lean; the observation keeps home_q as its reference, as on Albert. Trained
+        # around the unlevelled home, v2 pulled Albert's arm back towards it during every catch (GB4: 0.2-0.4 rad, ball lost).
+        self._home_ep = self._levelled(self.home_q)
+        q0 = self._home_ep + r.uniform(-0.03, 0.03, 5)
         d.qpos[self.q_adr] = q0
         self._q_target = q0.copy()
         d.ctrl[self.act_ids] = q0
@@ -700,7 +728,7 @@ class BalanceEnv:
         else:
             reward = self._bounce_reward(h, dist, vrel) - self.smooth_penalty * float(np.sum((a - self._prev_a) ** 2))
         if self.home_penalty:
-            reward -= self.home_penalty * float(np.sum(((d.qpos[self.q_adr] - self.home_q) / 0.35) ** 2))
+            reward -= self.home_penalty * float(np.sum(((d.qpos[self.q_adr] - self._home_ep) / 0.35) ** 2))
         # noisy, delayed ball observation
         b = self._bn
         b["ou"] = np.exp(-DT / 2.0) * b["ou"] + np.sqrt(1 - np.exp(-DT)) * r.normal(0, 0.0025, 2) * b["k"]

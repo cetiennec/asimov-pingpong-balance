@@ -383,21 +383,13 @@ def look_at(kin, q_arm, target_world=None, waist=0.0, base_quat=(1, 0, 0, 0), ax
 
 
 def level_dq(kin, q_arm, base_quat=(1, 0, 0, 0), waist=0.0):
-    """Inverse kinematics on the arm model: the joint change that turns the blade's normal to vertical (vertical from the IMU,
-    through base_quat) while keeping the blade centre where it is. Least squares on the model Jacobian, a little damping."""
+    """The joint change that turns the blade's normal to vertical (vertical from the IMU, through base_quat) while keeping the
+    blade centre where it is, on the arm model (asimov_pp.env.level_step, which the training env uses too)."""
+    from asimov_pp.env import level_step
     def frame(q):
         kin.update(q, waist=waist, base_quat=base_quat)
         return kin.blade_frame()
-    c0, R0 = frame(q_arm)
-    n = R0[:, 2]
-    J_n, J_c, eps = np.zeros((3, 5)), np.zeros((3, 5)), 1e-4
-    for j in range(5):
-        dq = np.zeros(5); dq[j] = eps
-        c1, R1 = frame(q_arm + dq)
-        J_n[:, j], J_c[:, j] = (R1[:, 2] - n) / eps, (c1 - c0) / eps
-    A = np.vstack([J_n, 3.0 * J_c, 0.05 * np.eye(5)])
-    b = np.r_[np.array([0.0, 0.0, 1.0]) - n, np.zeros(3), np.zeros(5)]
-    return np.linalg.lstsq(A, b, rcond=None)[0], float(np.degrees(np.arccos(np.clip(n[2], -1, 1))))
+    return level_step(frame, q_arm)
 
 
 # ---- never DAMP: every script hands Albert back to Menlo's balance controller (balance()) when it ends, whatever happens ----
