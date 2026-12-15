@@ -92,6 +92,13 @@ CAM_F, CAM_W, CAM_H = 760.9, 1280, 720
 # detection noise (px): centre jitter (1.5 mm at the blade, as measured on Albert) and apparent radius (assumed: not logged on
 # Albert yet); both grow with the ball's speed (motion blur in a ~10 ms exposure)
 CAM_CENTRE_PX, CAM_RADIUS_PX, CAM_EXPOSURE = 2.6, 1.2, 0.010
+# the Orbbec Gemini 335 in Albert's brow (cam_kind="gemini"): left infrared camera in the torso frame, from
+# albert/camera_calibration_gemini.json (2026-12-15) at run_policy's neck (yaw -0.70, pitch -0.28) and the home arm; 640 x 480,
+# rectified stereo pair (baseline 50.4 mm), 1 ms exposure. Depth from the disparity, not from the ball's size.
+GEM_IN_TORSO = np.array([0.05614, -0.12076, 0.46283])
+GEM_R_TORSO = np.array([[-0.64878, -0.3676, 0.66629], [-0.7565, 0.40633, -0.51245], [-0.08236, -0.83652, -0.54171]])
+GEM_F, GEM_W, GEM_H, GEM_CX, GEM_CY, GEM_B = 375.8, 640, 480, 318.8, 240.5, 0.0504
+GEM_CENTRE_PX, GEM_EXPOSURE, GEM_CALIB_STD = 0.35, 0.001, 0.003  # as albert/stereo_ball.py assumes
 # air drag of the ball (estimator.K_DRAG: rho Cd A / 2m)
 from asimov_pp.estimator import K_DRAG  # noqa: E402
 
@@ -205,11 +212,12 @@ class BalanceEnv:
                  seed: int | None = None, arm_dyn=None, kf_params=None, cam_outliers: float = 0.0, cam_drops: float = 0.0, cam_air_miss: float = 0.0, cam_lat_jitter: float = 0.0,
                  tilt_bias: float = 0.0, stand_gravity2=None, bounce=None, p_rest: float = 0.3, privileged: bool = False,
                  cam_noise_px=None, kf_noise_px=None, kf_paddle_acc: bool = False, plan_obs: bool = False, unc_obs: bool = False,
-                 model: mujoco.MjModel | None = None):
+                 cam_kind: str = "head", model: mujoco.MjModel | None = None):
         self.task = STAGES[task] if isinstance(task, str) else task
         self.domain_rand, self.ball_noise, self.max_latency, self.home_penalty = domain_rand, ball_noise, max_latency, home_penalty
         self.smooth_penalty, self.air_penalty, self.camera_obs = smooth_penalty, air_penalty, camera_obs
         self.cam_fps, self.cam_latency = tuple(cam_fps), tuple(cam_latency)
+        self.cam_kind = cam_kind  # "head": the head camera (depth from the ball's size); "gemini": the stereo camera in the brow
         self.home_q = np.array(home_q, float) if home_q is not None else HOMES[home].copy()
         # ball placed within this radius (m), with up to this speed (m/s) per axis, dropped from up to this height (m, optional)
         self.ball_start = tuple(ball_start) + (0.0,) * (3 - len(ball_start))
@@ -560,7 +568,8 @@ class BalanceEnv:
     def _camera(self):
         """Nominal head camera (what the robot believes: centre, rotation world <- camera) and the true one (calibration error)."""
         tp, tR = self.d.xpos[self.torso_id], self.d.xmat[self.torso_id].reshape(3, 3)
-        o, Rc = tp + tR @ CAM_IN_TORSO, tR @ CAM_R_TORSO
+        gem = self.cam_kind == "gemini"
+        o, Rc = tp + tR @ (GEM_IN_TORSO if gem else CAM_IN_TORSO), tR @ (GEM_R_TORSO if gem else CAM_R_TORSO)
         Re = np.empty(9); mujoco.mju_quat2Mat(Re, self._cam_rot)
         return (o, Rc), (o + self._cam_dp, Re.reshape(3, 3) @ Rc)
 
@@ -574,6 +583,8 @@ class BalanceEnv:
         Pc = Rt.T @ (P - ot)
         if Pc[2] < 0.1:
             return None
+        if self.cam_kind == "gemini":
+            return self._stereo_detect(o, Rc, Pc, k)
         rho = float(np.linalg.norm(Pc))
         px = CAM_F * Pc[:2] / Pc[2] + [CAM_W / 2, CAM_H / 2]
         r_px = CAM_F * BALL_R / rho
@@ -592,6 +603,35 @@ class BalanceEnv:
         _, R = self.blade_frame()
         z = z + R[:, :2] @ self._bn["ou"]
         return z, Rz
+
+    def _stereo_detect(self, o, Rc, Pc, k):
+        """The Gemini: the ball centre in the left and right images (pixel noise, motion blur), triangulated in the nominal
+        camera (as albert/stereo_ball.triangulate), with its covariance."""
+        r, f, B = self.rng, GEM_F, GEM_B
+        rho = float(np.linalg.norm(Pc))
+        r_px = f * BALL_R / rho
+        xl, yl = f * Pc[0] / Pc[2] + GEM_CX, f * Pc[1] / Pc[2] + GEM_CY
+        xr = f * (Pc[0] - B) / Pc[2] + GEM_CX
+        if not (r_px <= xr and xl <= GEM_W - r_px and r_px <= yl <= GEM_H - r_px):
+            return None  # out of either image
+        v = self.d.qvel[self.ball_v:self.ball_v + 3]
+        blur = float(np.linalg.norm(v)) * GEM_EXPOSURE * f / rho
+        sc = (self.cam_noise_px[0] if self.cam_noise_px != (CAM_CENTRE_PX, CAM_RADIUS_PX) else GEM_CENTRE_PX) * k + 0.1 * blur
+        xl, xr = xl + r.normal(0, sc), xr + r.normal(0, sc)
+        yl = yl + r.normal(0, sc)
+        d = xl - xr
+        if d <= 0.5:
+            return None
+        Z = f * B / d
+        p = np.array([(xl - GEM_CX) * Z / f, (yl - GEM_CY) * Z / f, Z])
+        kc = (self.kf_noise_px[0] if self.kf_noise_px else GEM_CENTRE_PX) + 0.1 * blur
+        s_lat, s_z = Z / f * kc, Z * Z / (f * B) * np.sqrt(2.0) * kc
+        u = p / np.linalg.norm(p)
+        C = s_lat ** 2 * np.eye(3) + (s_z ** 2 - s_lat ** 2) * np.outer(u, u) + GEM_CALIB_STD ** 2 * np.eye(3)
+        z = o + Rc @ p
+        _, R = self.blade_frame()
+        z = z + R[:, :2] @ self._bn["ou"]
+        return z, Rc @ C @ Rc.T
 
     def _kf3_obs(self):
         x = self.kf.state()

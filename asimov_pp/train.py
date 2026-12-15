@@ -51,6 +51,8 @@ def main():
     p.add_argument("--smooth-penalty", type=float, default=0.01, help="reward -= this * sum((a - a_prev)^2)")
     p.add_argument("--air-penalty", type=float, default=0.0, help="reward -= this when the ball is > 3 mm above the blade")
     p.add_argument("--camera-obs", action="store_true", help="ball seen through the head-camera model: 25-30 fps, 40-120 ms latency")
+    p.add_argument("--cam-kind", choices=("head", "gemini"), default="head", help="camera model: the head camera (depth from the "
+                   "ball's size) or the Gemini 335 stereo pair in the brow")
     p.add_argument("--cam-fps", type=float, nargs=2, default=(25.0, 30.0), help="camera model: frame rate range")
     p.add_argument("--cam-latency", type=float, nargs=2, default=(0.04, 0.12), help="camera model: latency range, s")
     p.add_argument("--home", choices=["default", "albert"], default="default", help="arm home pose (albert: paddle higher, in view)")
@@ -90,7 +92,7 @@ def main():
                         home_q=a.home_q, stand_gravity=a.stand_gravity, ball_start=a.ball_start,
                         estimator=a.estimator, act_latency=a.act_latency, arm_dyn=a.arm_dyn,
                         cam_outliers=a.cam_outliers, cam_drops=a.cam_drops, cam_air_miss=a.cam_air_miss, cam_lat_jitter=a.cam_lat_jitter, kf_noise_px=a.kf_noise_px, tilt_bias=a.tilt_bias,
-                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc, plan_obs=a.plan_obs, unc_obs=a.unc_obs)
+                        stand_gravity2=a.stand_gravity2, kf_paddle_acc=a.kf_paddle_acc, plan_obs=a.plan_obs, unc_obs=a.unc_obs, cam_kind=a.cam_kind)
     N, T = env.n_envs, a.steps
     ac = ActorCritic(env.obs_dim, env.act_dim, critic_dim=env.full_dim)
     if a.init:

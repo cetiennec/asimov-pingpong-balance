@@ -42,7 +42,9 @@ CAMERAS = {"albert": dict(cam_fps=(18, 30), cam_latency=(0.07, 0.16)), "albert22
            "cam60": dict(cam_fps=(60, 60), cam_latency=(0.03, 0.045), cam_drops=0.04),
            # a 120 fps global-shutter camera: no motion blur, so the precise detector's noise
            "gs120": dict(cam_fps=(120, 120), cam_latency=(0.02, 0.03), cam_noise_px=(1.3, 0.4), cam_drops=0.02),
-           "measured": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_drops=0.5, cam_outliers=0.5)}
+           "measured": dict(cam_fps=(30, 30), cam_latency=(0.04, 0.06), cam_drops=0.5, cam_outliers=0.5),
+           # the Gemini 335 stereo pair as run on Albert (G1_6, GB1, 2026-12-15): 90 fps, 12-22 ms capture to use, 1 % misses
+           "gemini": dict(cam_kind="gemini", cam_fps=(88, 90), cam_latency=(0.012, 0.025), cam_drops=0.03, cam_outliers=0.03)}
 
 
 def env_kwargs(target, grav, realistic=True, camera="albert"):
