@@ -249,7 +249,7 @@ def triangulate(xl, yl, xr, lens, baseline, centre_px_std=CENTRE_PX_STD, calib_s
     """Left / right pixel centres -> ball centre in the left camera's frame (x right, y down, z forward) and its 3x3
     covariance: lateral error Z / f * s, depth error Z^2 / (f B) * sqrt(2) s, plus a calibration floor."""
     fx, fy, cx, cy = lens["fx"], lens["fy"], lens["cx"], lens["cy"]
-    d = xl - xr
+    d = xl - xr + lens.get("disp_offset", 0.0)  # the stereo's own disparity bias, px (calibrate_camera --gemini --poses)
     if d <= 0.5:
         return None, None
     Z = fx * baseline / d

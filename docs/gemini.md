@@ -52,8 +52,16 @@ Build the Rust library for the Pi first (`rust/ball_detect/build_pi.sh`, needs z
 ```bash
 albert/onboard.sh albert.gemini_camera --ball --seconds 20          # hold the ball ~40 cm in front of the brow
 albert/onboard.sh albert.calibrate_camera --supported --gemini      # gantry, rope taut: the 9 spots
+albert/onboard.sh albert.calibrate_camera --supported --gemini --poses   # then: 12 arm poses, ball on the blade's centre
 albert/onboard.sh albert.run_policy --supported --gantry --controller mpc --gemini --duration 60 --log logs/G1.csv
 ```
+
+`--poses` (albert/gemini_poses.py, after reBot B601): the 9 spots have the arm still, so the image hardly fixes the camera's
+tilt and the stereo depth is never checked over a range (GB1, 2026-12-15: a resting ball read +17 mm above the blade). The
+arm moves the levelled blade +-4 cm around home; one fit solves the camera pose, the stereo's disparity offset (stored as
+`lens.disp_offset`, applied by `stereo_ball.triangulate`) and where the ball sat at each pose. Synthetic test
+(`python -m albert.gemini_poses --selftest`, ball within 3 mm of the centre): heights within ~3 mm, position on the blade
+within 2 mm. Redo the fit offline: `python -m albert.gemini_poses --refit albert/calibration_poses_gemini_<date>.json`.
 
 ## Setting up a new Pi
 

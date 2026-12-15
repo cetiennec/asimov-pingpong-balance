@@ -162,6 +162,8 @@ def _main():
     p.add_argument("--gemini", action="store_true", help="calibrate the Gemini 335 (left infrared camera) instead of the head camera")
     p.add_argument("--ir-exposure", type=int, default=3000, help="--gemini: us (the ball is still: a longer exposure is fine)")
     p.add_argument("--ir-gain", type=int, default=None)
+    p.add_argument("--poses", action="store_true", help="--gemini: the arm moves the levelled blade to 12 poses and the ball "
+                   "rests on its centre at each (albert/gemini_poses.py): fixes the camera's tilt and the stereo's depth bias")
     p.add_argument("--ir-polarity", type=int, default=1, choices=(1, -1), help="--gemini: ball brighter (1) / darker (-1)")
     a = p.parse_args()
     if a.gemini and a.sim:
@@ -308,6 +310,11 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 imageio.imwrite(ROOT / "calibration_view.png", debug_image(f.to_numpy(), ball))
                 print(f"  head-camera view saved to {ROOT / 'calibration_view.png'} (blue = paddle found)")
             level = None
+        if a.gem and a.poses:
+            from albert.gemini_poses import run_poses
+            run_poses(a, robot, kin, ball, hold)
+            hand_back(robot)
+            return
         samples, truth, last, stereo, head_px = [], [], None, [], []
         for k, (u, w) in enumerate(SPOTS, 1):  # k: the number printed next to the spot on the sheet (spots_template)
             print(f"spot {k} of {len(SPOTS)} (u={100*u:+.0f} cm, w={100*w:+.0f} cm): ball on spot {k}")
