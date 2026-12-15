@@ -771,9 +771,6 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
         # pose, rejected the good detections after it, and the ball counted as lost while still on the paddle. Now: no catch-up
         # burst, the predictor restarted from detections captured after the freeze, the pose held meanwhile.
         t_wall_prev, t_resume, reacq_until, freezes = None, None, None, []
-        # a C watchdog (runs without the GIL): a step not done within 100 ms -> every thread's stack into <log>_freeze_stacks.txt
-        import faulthandler
-        stacks_fh = None if a.sim else open(a.log.replace(".csv", "_freeze_stacks.txt"), "w")
         print("WAIT: arm at the home pose; put the ball on the paddle (Ctrl+C to end)")
         try:
             stop_file = os.path.join(os.getcwd(), "STOP")
@@ -784,8 +781,6 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                 if k % 25 == 0 and os.path.exists(stop_file):  # touch STOP (e.g. over ssh): end now, hand back to balance
                     os.remove(stop_file); print("STOP file: ending the session", flush=True)
                     break
-                if stacks_fh is not None:
-                    faulthandler.dump_traceback_later(PERIOD + 0.08, file=stacks_fh)  # re-armed every step (16 us)
                 st = get_state()
                 if not a.sim:
                     now_w = time.monotonic()
@@ -1027,12 +1022,6 @@ def _session(a, robot, calib, cam, ball, policy, kin, kin_cam, obs_b, gains, q_l
                   f"detected {1000 * np.median(T[:, 4] - T[:, 3]):.1f} ms later"
                   + (f"; edge stamp to detection {np.median(stamp):.0f} ms median, {np.percentile(stamp, 90) - np.percentile(stamp, 10):.0f} ms "
                      "p10-p90 spread (meaningful only if the edge stamp is the Pi's wall clock)" if stamp is not None else "; no edge stamp"))
-        if stacks_fh is not None:
-            faulthandler.cancel_dump_traceback_later(); stacks_fh.close()
-            if os.path.getsize(stacks_fh.name):
-                print(f"thread stacks during the freeze(s): {stacks_fh.name}")
-            else:
-                os.remove(stacks_fh.name)
         if freezes:
             print(f"control loop froze {len(freezes)}x (" + ", ".join(f"{1000 * d:.0f} ms at {t_:.1f} s" for t_, d in freezes) + ")")
         print(f"session {len(rows) * PERIOD:.0f} s ({reason}): {n_catch} catches, {bal:.1f} s {'bouncing' if a.bounce else 'balancing'} in total"

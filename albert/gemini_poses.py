@@ -1,4 +1,4 @@
-"""Gemini 335 calibration across arm poses (`calibrate_camera --supported --gemini --poses`), after reBot B601's method.
+"""Gemini 335 calibration across arm poses (`calibrate_camera --supported --gemini`), after reBot B601's method.
 
 The 9-spot calibration has the arm still: one blade pose, an 8 cm patch seen from 40 cm. The image hardly fixes the camera's
 tilt there, and the stereo depth is never checked over a range; on 2026-12-15 a ball resting on the blade read +17 mm above
@@ -143,7 +143,7 @@ def finish(j, S, out_file, prev_calib):
 
 
 def run_poses(a, robot, kin, ball, hold):
-    """On Albert (calibrate_camera --gemini --poses): the blade to each pose, the ball on its centre, one detection each."""
+    """On Albert (calibrate_camera --gemini): the blade to each pose, the ball on its centre, one detection each."""
     from albert.calibrate_camera import snapshot
     from albert.common import ARM_IDX, KD, KP, WAIST_IDX, fw_to_mjcf, level_dq, mjcf_to_fw
     from albert.common import Kinematics

@@ -9,8 +9,8 @@ in ball_camera.py if the ball is not the only white blob).
 
     python -m albert.calibrate_camera --supported          # on Albert (robot hanging from its gantry)
     python -m albert.calibrate_camera --sim                # on the simulated Albert
-    python -m albert.calibrate_camera --supported --gemini # the Gemini 335 in the brow (left infrared camera; the ball found
-                                                           # by stereo; -> albert/camera_calibration_gemini.json)
+    python -m albert.calibrate_camera --supported --gemini # the Gemini 335 in the brow: the ball on the blade's centre at 12
+                                                           # arm poses (albert/gemini_poses.py; -> camera_calibration_gemini.json)
 
 Mark the spots with a pen on the rubber: u runs along the handle (+u towards the tip), w across the blade (+w to the left of
 the handle seen from above, robot side), as drawn in albert/calibration_spots.png (spots numbered in the order asked).
@@ -131,8 +131,6 @@ def _main():
     p.add_argument("--gemini", action="store_true", help="calibrate the Gemini 335 (left infrared camera) instead of the head camera")
     p.add_argument("--ir-exposure", type=int, default=3000, help="--gemini: us (the ball is still: a longer exposure is fine)")
     p.add_argument("--ir-gain", type=int, default=None)
-    p.add_argument("--poses", action="store_true", help="--gemini: the arm moves the levelled blade to 12 poses and the ball "
-                   "rests on its centre at each (albert/gemini_poses.py): fixes the camera's tilt and the stereo's depth bias")
     p.add_argument("--ir-polarity", type=int, default=1, choices=(1, -1), help="--gemini: ball brighter (1) / darker (-1)")
     a = p.parse_args()
     if a.gemini and a.sim:
@@ -279,31 +277,23 @@ def _calibrate(a, robot, kin, ball, start, hold):
                 imageio.imwrite(ROOT / "calibration_view.png", debug_image(f.to_numpy(), ball))
                 print(f"  head-camera view saved to {ROOT / 'calibration_view.png'} (blue = paddle found)")
             level = None
-        if a.gem and a.poses:
+        if a.gem:  # the arm moves the levelled blade to 12 poses, the ball on its centre at each
             from albert.gemini_poses import run_poses
             run_poses(a, robot, kin, ball, hold)
             hand_back(robot)
             return
-        samples, truth, last, stereo = [], [], None, []
+        samples, truth, last = [], [], None
         for k, (u, w) in enumerate(SPOTS, 1):  # k: the number printed next to the spot on the sheet (spots_template)
             print(f"spot {k} of {len(SPOTS)} (u={100*u:+.0f} cm, w={100*w:+.0f} cm): ball on spot {k}")
             snap, last = snapshot(robot, kin, ball, sim_spot=(u, w) if a.sim else None, hold=hold, gem=a.gem)
             if snap is None:
                 print("  ball not detected: skipped"); continue
             px, (hp, hR), (bc, bR), det = snap
-            if a.gem:
-                stereo.append(np.asarray(det[3]))
-                print(f"  found at ({px[0]:.1f}, {px[1]:.1f}) px, radius {det[2]:.1f} px, {100 * det[3][2]:.1f} cm from the camera")
             P = bc + bR @ np.array([u, w, 0.005 + 0.020])
             samples.append((px, P, hp, hR)); truth.append((u, w, bc, bR, hp, hR))
         if len(samples) < 5:
-            sys.exit(f"only {len(samples)} detections: check the lighting and the ball thresholds (see "
-                     + ("logs/calibration_mask_gemini.png and logs/calib_gemini_miss_*.npz)" if a.gem else "calibration_mask.png)"))
+            sys.exit(f"only {len(samples)} detections: check the lighting and the ball thresholds (see calibration_mask.png)")
         frame = last.to_numpy() if last is not None else None
-        if a.gem:
-            _finish_gemini(a, samples, truth, stereo, frame)
-            hand_back(robot)
-            return
         # every spot, so a fit can be redone without the robot: python -m albert.calibrate_camera --refit <file>
         spots_file = ROOT / ("calibration_spots_sim.json" if a.sim else f"calibration_spots_{time.strftime('%Y%m%d_%H%M%S')}.json")
         spots_file.write_text(json.dumps(dict(width=frame.shape[1], height=frame.shape[0], spots=[
@@ -324,41 +314,6 @@ def _calibrate(a, robot, kin, ball, start, hold):
             import imageio
             imageio.imwrite(ROOT / ("calibration_mask_sim.png" if a.sim else "calibration_mask.png"), debug_image(frame, ball))
         hand_back(robot)  # the legs stay in the stance until Menlo's controller takes over
-
-
-def _finish_gemini(a, samples, truth, stereo, frame):
-    """--gemini: fit the left camera's pose (lens known), check it against the stereo positions, write the calibration."""
-    from albert.gemini_camera import CALIB_FILE_GEMINI
-    gcam, seed = a.gem[:2]
-    spots_file = ROOT / f"calibration_spots_gemini_{time.strftime('%Y%m%d_%H%M%S')}.json"
-    spots_file.write_text(json.dumps(dict(width=gcam.width, height=gcam.height, spots=[
-        dict(u=u, w=w, px=np.asarray(px).tolist(), P=np.asarray(P).tolist(), hp=np.asarray(hp).tolist(), hR=np.asarray(hR).tolist(),
-             bc=np.asarray(bc).tolist(), bR=np.asarray(bR).tolist(), p_cam=np.asarray(pc).tolist())
-        for (px, P, _, _), (u, w, bc, bR, hp, hR), pc in zip(samples, truth, stereo)])))
-    print(f"  spots saved to {spots_file}")
-    cam, mean_px, max_px, errs, kept, kept_truth = robust_fit(gcam.width, gcam.height, samples, truth, lens=gcam.lens(),
-                                                              params0=seed.p)
-    # the stereo check: each spot's triangulated position, through the fitted pose, against the arm model's
-    Rc, t, _ = cam._cam()
-    d3 = [np.linalg.norm(hp + hR @ (t + Rc @ pc) - P) * 1000 for (px, P, hp, hR), pc in zip(samples, stereo)]
-    ok = np.mean(errs) <= 6.0
-    print(f"camera fitted on {len(kept)} spots: reprojection {mean_px:.1f} px mean, {max_px:.1f} px max; on the blade "
-          f"{np.mean(errs):.1f} mm mean, {np.max(errs):.1f} mm max; stereo 3D vs the arm model {np.median(d3):.1f} mm median, "
-          f"{np.max(d3):.1f} mm max")
-    dang = np.degrees(np.arccos(np.clip((np.trace(seed._cam()[0].T @ Rc) - 1) / 2, -1, 1)))
-    print(f"  vs the CAD pose: {dang:.1f} deg, {1000 * np.linalg.norm(t - seed.p[3:6]):.0f} mm")
-    out = CALIB_FILE_GEMINI if ok else CALIB_FILE_GEMINI.with_name(CALIB_FILE_GEMINI.stem + "_rejected.json")
-    if ok and CALIB_FILE_GEMINI.exists():
-        hist = ROOT / "calibration_history"; hist.mkdir(exist_ok=True)
-        (hist / f"camera_calibration_gemini_{time.strftime('%Y%m%d_%H%M%S')}.json").write_text(CALIB_FILE_GEMINI.read_text())
-    out.write_text(json.dumps(dict(cam.to_json(), baseline_m=gcam.baseline, camera=f"{gcam.name} {gcam.serial}, left infrared",
-                                   source=f"spots {spots_file.name}", reproj_px=[mean_px, max_px], spot_err_mm=float(np.mean(errs)),
-                                   stereo_err_mm=float(np.median(d3))), indent=1))
-    print(f"  -> {out}" + ("" if ok else " (rejected: was the ball resting, hands away, on the right spots?)"))
-    if frame is not None:
-        import imageio
-        from albert.gemini_camera import stretch
-        imageio.imwrite(ROOT / "calibration_mask_gemini.png", stretch(frame))
 
 
 if __name__ == "__main__":
