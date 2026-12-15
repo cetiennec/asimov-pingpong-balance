@@ -170,6 +170,46 @@ def match_right(R_img, left, f, baseline, z_range=(0.15, 1.0), polarity=1, expec
     return best
 
 
+def refine_xr(L, R, xl, yl, r, xr0, f, baseline, rows=1):
+    """The ball's x in the right image by normalised correlation of its left patch (a 1.6 r box) along the same rows, sub-pixel
+    (parabola), over the disparities from xr0 +-6 px and the ball's size (0.7-1.4x). A peak match can sit on another bright
+    spot of the row: on Albert's bright infrared paddle the disparity was off by up to 6 px (4 cm, 2026-12-15 poses).
+    Returns xr or None (no clear peak)."""
+    h = int(np.ceil(1.6 * r)); xi, yi = int(round(xl)), int(round(yl))
+    H, W = L.shape
+    if xi - h < 0 or yi - h - rows < 0 or xi + h + 1 > W or yi + h + rows + 1 > H:
+        return None
+    tpl = L[yi - h:yi + h + 1, xi - h:xi + h + 1].astype(np.float32)
+    tpl = tpl - tpl.mean(); tn = float(np.sqrt((tpl * tpl).sum()))
+    if tn < 1e-3:
+        return None
+    d_size = baseline * r / BALL_R  # f B / (f R / r)
+    d_lo = int(np.floor(min(xl - xr0 - 6, 0.7 * d_size))); d_hi = int(np.ceil(max(xl - xr0 + 6, 1.4 * d_size)))
+    best = (-2.0, None, None)
+    for dy in range(-rows, rows + 1):
+        y0 = yi + dy - h
+        x_lo, x_hi = max(xi - d_hi - h, 0), min(xi - d_lo + h + 1, W)
+        if x_hi - x_lo < 2 * h + 3:
+            continue
+        strip = R[y0:y0 + 2 * h + 1, x_lo:x_hi].astype(np.float32)
+        win = np.lib.stride_tricks.sliding_window_view(strip, tpl.shape)[0]  # (n, 2h+1, 2h+1)
+        wm = win - win.mean(axis=(1, 2), keepdims=True)
+        ncc = (wm * tpl).sum(axis=(1, 2)) / (np.sqrt((wm * wm).sum(axis=(1, 2))) * tn + 1e-6)
+        k = int(np.argmax(ncc))
+        if ncc[k] > best[0]:
+            best = (float(ncc[k]), ncc, k + x_lo + h)
+    score, ncc, xc = best
+    if ncc is None or score < 0.6:
+        return None
+    k = int(np.argmax(ncc))
+    sub = 0.0
+    if 0 < k < len(ncc) - 1:
+        a, b, c = ncc[k - 1], ncc[k], ncc[k + 1]
+        den = a - 2 * b + c
+        sub = 0.5 * (a - c) / den if den < 0 else 0.0
+    return float(xc + sub + (xl - xi))  # the left patch was centred on the rounded pixel
+
+
 def _disc_score(sub, r):
     """Mean brightness inside the ball (a 1.2 r square) minus the 40th percentile of 16 points on a ring at 1.5 r: high for a bright disc of
     radius r even when fingers cover part of its surroundings (a top hat / roundness test merges the ball with the hand)."""
@@ -239,6 +279,7 @@ def detect_disc(frame, cam, baseline, roi, r_px, expect=None, gate_px=None, z_ra
         for xr, yr, _, sr in disc_peaks(frame.R, band, r_px):
             d = xl - xr
             if dmin <= d <= dmax and abs(yr - yl) <= 2.5 and 0.6 < sr / sl < 1.6 and 0.6 < (f * baseline / d) / (f * BALL_R / r_px) < 1.7:
+                xr = refine_xr(frame.L, frame.R, xl, yl, r_px, xr, f, baseline) or xr
                 p, C = triangulate(xl, yl, xr, lens, baseline)
                 if p is not None:
                     return dict(det=(xl, yl, r_px), xr=xr, p_cam=p, C_cam=C, z3=None, R3=None)
@@ -279,6 +320,8 @@ def detect_stereo(frame, cam, baseline, roi, r_px=None, expect=None, gate_px=Non
         m = match_right(R, left, lens["fx"], baseline, polarity=polarity)
         if m is None:
             continue
+        if bg is None:  # the correlation needs the raw images
+            m = (refine_xr(frame.L, frame.R, left[0], left[1], left[2], m[0], lens["fx"], baseline) or m[0], m[1])
         p, C = triangulate(left[0], left[1], m[0], lens, baseline)
         if p is None:
             continue

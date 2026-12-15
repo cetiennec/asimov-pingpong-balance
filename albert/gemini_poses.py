@@ -107,6 +107,13 @@ def finish(j, S, out_file, prev_calib):
     """Fit, report, write the calibration (the previous one into calibration_history/)."""
     lens, B = j["lens"], j["baseline_m"]
     p_prev = np.asarray(prev_calib["params"][:6], float)
+    # a pose whose ball is far from where the arm put the blade centre (> 30 px, ~3 cm: placed off centre, or another blob)
+    rp0 = heights(S, lens, B, p_prev, 0.0)["reproj_px"]
+    keep = [i for i in range(len(S)) if rp0[i] <= 30.0]
+    for i in range(len(S)):
+        if i not in keep:
+            print(f"  pose {i + 1}: ball {rp0[i]:.0f} px from the blade centre: dropped")
+    S = [S[i] for i in keep]
     d_prev = prev_calib.get("lens", {}).get("disp_offset", 0.0)
     before = heights(S, lens, B, p_prev, d_prev)
     p6, d0, uw, after = fit_poses(S, lens, B, p_prev)
@@ -151,6 +158,7 @@ def run_poses(a, robot, kin, ball, hold):
     kin_ik.update(q_home, waist=st.joint_pos[WAIST_IDX], base_quat=st.quat)
     c_home = kin_ik.blade_frame()[0].copy()
     rows = []
+    frames_dir = Path(CALIB_FILE_GEMINI).parent.parent / "logs" / f"calib_poses_{time.strftime('%Y%m%d_%H%M%S')}"
     print(f"{len(POSE_OFFSETS)} blade poses, +-4 cm around home, blade level: put the ball on the blade's CENTRE each time "
           "(no stencil; a pen dot at the centre helps)")
     for i, off in enumerate(POSE_OFFSETS, 1):
@@ -167,10 +175,13 @@ def run_poses(a, robot, kin, ball, hold):
             robot.set_joints(hold, duration=0.6, wait=False, kp=KP, kd=KD); time.sleep(0.9)
         print(f"pose {i} of {len(POSE_OFFSETS)} (blade {100 * off[0]:+.0f} {100 * off[1]:+.0f} {100 * off[2]:+.0f} cm, "
               f"{tilt:.1f} deg from level): ball on the blade's centre", flush=True)
-        snap, _ = snapshot(robot, kin, ball, hold=hold, gem=a.gem)
+        snap, fr = snapshot(robot, kin, ball, hold=hold, gem=a.gem)
         if snap is None:
             print("  ball not found: skipped"); continue
         px, (hp, hR), (bc, bR), det = snap
+        if fr is not None and hasattr(fr, "L"):  # the pair, to redo the stereo matching offline (logs: the room is in it)
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(frames_dir / f"pose_{i:02d}.npz", L=fr.L, R=fr.R, px=np.asarray(px), r_px=float(det[2]))
         rows.append(dict(offset=list(off), px=list(map(float, px)), p_cam=np.asarray(det[3]).tolist(), hp=hp.tolist(),
                          hR=hR.tolist(), bc=bc.tolist(), bR=bR.tolist()))
         print(f"  found at ({px[0]:.1f}, {px[1]:.1f}) px, {100 * det[3][2]:.1f} cm from the camera")
